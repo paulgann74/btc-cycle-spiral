@@ -151,8 +151,15 @@ main { padding: 28px 7vw 80px; max-width: 1280px; margin: 0 auto; }
 .toggle button.on { background: var(--orange); color: #14110b; }
 
 .viz { position: relative; }
-#clock-wrap { max-width: 820px; margin: 0 auto; }
+#clock-wrap { max-width: 920px; margin: 0 auto; }
 #clock { width: 100%; height: auto; display: block; }
+.clock-note {
+  margin: 4px 8px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
 .chart svg { width: 100%; height: auto; display: block; }
 .chart { overflow: hidden; }
 

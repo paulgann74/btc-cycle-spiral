@@ -163,9 +163,158 @@
   }
 
   /* ---------- clock ---------- */
+  const ORANGE = "#f7931a";
+  const CLOCK = { vw: 1000, vh: 920, cx: 500, cy: 460 };
+
+  function fmtMonYear(iso) {
+    if (!iso) return "—";
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const [y, m] = iso.split("-").map(Number);
+    return months[m - 1] + " " + y;
+  }
+  function estimateTextWidth(lines, fontSize) {
+    let max = 0;
+    for (const line of lines) max = Math.max(max, line.length * fontSize * 0.62);
+    return max;
+  }
+  function boxHeight(lines, fontSize) {
+    return lines.length * (fontSize + 2) + 2;
+  }
+  function diamondPoints(x, y, s) {
+    return x.toFixed(1) + "," + (y - s).toFixed(1) + " " +
+      (x + s).toFixed(1) + "," + y.toFixed(1) + " " +
+      x.toFixed(1) + "," + (y + s).toFixed(1) + " " +
+      (x - s).toFixed(1) + "," + y.toFixed(1);
+  }
+  function clockAngle(x, y, cx, cy) {
+    return Math.atan2(x - cx, -(y - cy));
+  }
+  function layoutClockCallouts(svg, cx, cy, VW, VH, items) {
+    const FONT = 12;
+    const GAP = 11;
+    const PAD = 14;
+    const TOP_BAND = 0.7;
+    const recs = items.map((it) => {
+      const angle = clockAngle(it.x, it.y, cx, cy);
+      let sector;
+      if (angle >= -TOP_BAND && angle <= 0) sector = "topLeft";
+      else if (angle > 0 && angle <= TOP_BAND) sector = "topRight";
+      else if (angle < 0) sector = "left";
+      else sector = "right";
+      const fontSize = it.fontSize || FONT;
+      return Object.assign({
+        angle, sector, fontSize,
+        w: estimateTextWidth(it.lines, fontSize),
+        h: boxHeight(it.lines, fontSize),
+      }, it);
+    });
+    const groups = { topLeft: [], topRight: [], left: [], right: [] };
+    recs.forEach((r) => groups[r.sector].push(r));
+
+    function packDown(list, y0, xFor, anchor) {
+      let y = y0;
+      list.forEach((r) => {
+        r.anchor = anchor;
+        r.ay = y + r.h / 2;
+        r.ax = xFor(r);
+        y = r.ay + r.h / 2 + GAP;
+      });
+    }
+    function clampRec(r) {
+      if (r.anchor === "end") {
+        if (r.ax - r.w < PAD) r.ax = PAD + r.w;
+        if (r.ax > VW - PAD) r.ax = VW - PAD;
+      } else if (r.anchor === "middle") {
+        if (r.ax - r.w / 2 < PAD) r.ax = PAD + r.w / 2;
+        if (r.ax + r.w / 2 > VW - PAD) r.ax = VW - PAD - r.w / 2;
+      } else {
+        if (r.ax < PAD) r.ax = PAD;
+        if (r.ax + r.w > VW - PAD) r.ax = VW - PAD - r.w;
+      }
+      if (r.ay - r.h / 2 < PAD) r.ay = PAD + r.h / 2;
+      if (r.ay + r.h / 2 > VH - PAD) r.ay = VH - PAD - r.h / 2;
+    }
+
+    // Top clusters: sort by angle so leaders fan and do not cross.
+    // Place each label above its projected point, then stack down if needed.
+    function packTop(list, side) {
+      list.sort((a, b) => a.angle - b.angle);
+      const y0 = PAD + 8;
+      list.forEach((r, i) => {
+        r.anchor = side === "left" ? "end" : "start";
+        const step = 36;
+        if (side === "left") r.ax = cx - 48 - (list.length - 1 - i) * step;
+        else r.ax = cx + 48 + i * step;
+      });
+      packDown(list, y0, (r) => r.ax, list[0] ? list[0].anchor : "start");
+    }
+    if (groups.topLeft.length) packTop(groups.topLeft, "left");
+    if (groups.topRight.length) packTop(groups.topRight, "right");
+
+    function packSide(list, side) {
+      if (!list.length) return;
+      // Top-to-bottom along the side, matching visual order so elbows do not cross.
+      if (side === "left") list.sort((a, b) => b.angle - a.angle);
+      else list.sort((a, b) => a.angle - b.angle);
+      const total = list.reduce((s, r) => s + r.h + GAP, 0) - GAP;
+      const midY = list.reduce((s, r) => s + r.y, 0) / list.length;
+      let y0 = midY - total / 2;
+      const topLimit = 175;
+      const botLimit = VH - PAD;
+      if (y0 < topLimit) y0 = topLimit;
+      if (y0 + total > botLimit) y0 = Math.max(topLimit, botLimit - total);
+      const minX = Math.min.apply(null, list.map((r) => r.x));
+      const maxX = Math.max.apply(null, list.map((r) => r.x));
+      packDown(
+        list,
+        y0,
+        (r) => (side === "left" ? Math.max(PAD + r.w, minX - 16) : Math.min(VW - PAD - 0, maxX + 16)),
+        side === "left" ? "end" : "start"
+      );
+    }
+    packSide(groups.left, "left");
+    packSide(groups.right, "right");
+
+    recs.forEach(clampRec);
+
+    recs.forEach((r) => {
+      const dx = r.x - cx, dy = r.y - cy;
+      const dist = Math.hypot(dx, dy) || 1;
+      const stub = 12;
+      const sx = r.x + (dx / dist) * stub;
+      const sy = r.y + (dy / dist) * stub;
+      const d = "M " + r.x.toFixed(1) + " " + r.y.toFixed(1) +
+        " L " + sx.toFixed(1) + " " + sy.toFixed(1) +
+        " L " + r.ax.toFixed(1) + " " + r.ay.toFixed(1);
+      svg.appendChild(svgEl("path", {
+        d, fill: "none", stroke: r.color, "stroke-width": 1, opacity: 0.65, "stroke-linejoin": "round",
+      }));
+      const n = r.lines.length;
+      const halo = "filter: drop-shadow(0 0 5px #080c14) drop-shadow(0 1px 3px #080c14);";
+      r.lines.forEach((line, i) => {
+        const attrs = {
+          x: r.ax,
+          y: r.ay + (i - (n - 1) / 2) * (r.fontSize + 2),
+          fill: r.color,
+          "font-size": r.fontSize,
+          "font-weight": i === 0 ? 600 : 500,
+          "font-family": "Instrument Sans, sans-serif",
+          "text-anchor": r.anchor,
+          "dominant-baseline": "middle",
+          style: halo,
+        };
+        const t = svgEl("text", attrs);
+        if (r.id && i === 0) t.setAttribute("id", r.id);
+        t.textContent = line;
+        svg.appendChild(t);
+      });
+    });
+  }
+
   function todayProgress() {
     const data = state.data;
     if (state.mode === "blocks") {
+      if (!data.blocks || !data.blocks.clock || !data.blocks.clock.rings[2]) return null;
       const lowH = data.blocks.clock.rings[2].lowHeight;
       const h = state.blockHeight;
       return h ? h - lowH : null;
@@ -177,16 +326,19 @@
     const data = state.data;
     const svg = $("clock");
     while (svg.firstChild) svg.removeChild(svg.firstChild);
-    const cx = 450, cy = 420, VW = 900, VH = 820;
+    const { vw: VW, vh: VH, cx, cy } = CLOCK;
+    svg.setAttribute("viewBox", "0 0 " + VW + " " + VH);
     let lap, rings, todayVal, topLo, topHi;
     const ringR = [118, 175, 232];
-    if (state.mode === "blocks") {
+    const blocksOk = data.blocks && data.blocks.clock;
+    if (state.mode === "blocks" && blocksOk) {
       const c = data.blocks.clock;
       lap = c.lap;
       rings = c.rings.map((r, i) => Object.assign({ r: ringR[i] }, r));
       todayVal = todayProgress();
       topLo = 153768; topHi = 160864;
     } else {
+      if (state.mode === "blocks" && !blocksOk) state.mode = "days";
       lap = 1434;
       rings = [
         { name: "2015–2018", r: ringR[0], climb: 1068, end: daysBetween(data.lows[0].date, data.lows[1].date) },
@@ -196,6 +348,7 @@
       todayVal = todayProgress();
       topLo = 1050; topHi = 1068;
     }
+    const useBlocks = state.mode === "blocks" && blocksOk;
 
     rings.forEach((ring) => {
       svg.appendChild(svgEl("circle", { cx, cy, r: ring.r, fill: "none", stroke: "#223044", "stroke-width": 18, opacity: 0.7 }));
@@ -215,19 +368,11 @@
     wedge.push("Z");
     svg.appendChild(svgEl("path", { d: wedge.join(" "), fill: GREEN, opacity: 0.09 }));
 
-    const guideLabels = state.mode === "blocks"
-      ? [[0, "LOW"], [lap * 0.25, ""], [lap * 0.5, ""], [lap * 0.75, "~159k blk"]]
-      : [[0, "LOW"], [lap * 0.25, "day ~359"], [lap * 0.5, ""], [lap * 0.75, "day ~1,076"]];
-    guideLabels.forEach(([day, lab]) => {
+    // Dashed crosshairs only — event labels replace the old compass text near 12 and 9.
+    [0, lap * 0.25, lap * 0.5, lap * 0.75].forEach((day) => {
       const [x0, y0] = polar(cx, cy, 70, day, lap);
       const [x1, y1] = polar(cx, cy, 258, day, lap);
       svg.appendChild(svgEl("line", { x1: x0, y1: y0, x2: x1, y2: y1, stroke: "#223044", "stroke-dasharray": "4 5", "stroke-width": 1 }));
-      if (lab) {
-        const [lx, ly] = polar(cx, cy, 292, day, lap);
-        const t = svgEl("text", { x: lx, y: ly, fill: GREY, "font-family": "IBM Plex Mono, monospace", "font-size": 13, "text-anchor": "middle", "dominant-baseline": "middle" });
-        t.textContent = lab;
-        svg.appendChild(t);
-      }
     });
 
     const drawn = [];
@@ -241,81 +386,128 @@
         svg.appendChild(tail);
         drawn.push(tail);
       }
-      const [tx, ty] = polar(cx, cy, ring.r, ring.climb, lap);
-      svg.appendChild(svgEl("circle", { cx: tx, cy: ty, r: 6, fill: "#fff", stroke: GREEN, "stroke-width": 2 }));
       const [nx, ny] = polar(cx, cy, ring.r, lap / 2, lap);
       const label = svgEl("text", { x: nx, y: ny, fill: "#fff", "font-size": 13, "font-weight": 600, "font-family": "Instrument Sans, sans-serif", "text-anchor": "middle", "dominant-baseline": "middle", style: "filter: drop-shadow(0 0 5px #080c14) drop-shadow(0 1px 3px #080c14);" });
       label.textContent = ring.name;
       svg.appendChild(label);
     });
 
-    const fmtProg = (v) => state.mode === "blocks" ? (fmtInt(v) + " blk") : ("day " + fmtInt(v));
-    const lowMarks = [];
-    // 2015 origin sits inside the first ring at 12 o'clock so it does not collide with the 2018 end-of-ring dot
-    lowMarks.push({
-      low: data.lows[0],
-      v: 0,
-      r: 80,
+    const fmtProg = (v) => useBlocks ? (fmtInt(v) + " blk") : ("day " + fmtInt(v));
+    const callouts = [];
+
+    function markDot(x, y, opts) {
+      const attrs = {
+        cx: x, cy: y, r: opts.r || 6,
+        fill: opts.fill, stroke: opts.stroke, "stroke-width": opts.sw || 2,
+      };
+      if (opts.id) attrs.id = opts.id;
+      svg.appendChild(svgEl("circle", attrs));
+    }
+    function markDiamond(x, y, opts) {
+      const el = svgEl("polygon", {
+        points: diamondPoints(x, y, opts.s || 6),
+        fill: opts.fill, stroke: opts.stroke, "stroke-width": opts.sw || 1.5,
+      });
+      if (opts.dash) el.setAttribute("stroke-dasharray", opts.dash);
+      svg.appendChild(el);
+    }
+
+    // Cycle lows. 2015 origin sits inside the first ring at 12 o'clock.
+    const lowMarks = [{
+      low: data.lows[0], v: 0, r: 80,
       lines: [
         data.lows[0].cycle + " low  ·  " + fmtMDY(data.lows[0].date),
         fmtUSD(data.lows[0].price) + "  ·  clock origin",
       ],
-    });
+    }];
     rings.forEach((ring, i) => {
       const low = data.lows[i + 1];
       if (!low) return;
       const unconfirmed = low.confirmed === false;
-      const lines = [
-        low.cycle + (unconfirmed ? " candidate low" : " low") + "  ·  " + fmtMDY(low.date),
-        fmtUSD(low.price) + "  ·  " + fmtProg(ring.end) + (unconfirmed ? "  ·  unconfirmed" : ""),
-      ];
-      lowMarks.push({ low, v: ring.end, r: ring.r, lines });
+      const title = unconfirmed
+        ? low.cycle + " candidate  ·  " + fmtMDY(low.date)
+        : low.cycle + " low  ·  " + fmtMDY(low.date);
+      const sub = fmtUSD(low.price) + "  ·  " + fmtProg(ring.end) + (unconfirmed ? "  ·  unconfirmed" : "");
+      lowMarks.push({ low, v: ring.end, r: ring.r, lines: [title, sub] });
+    });
+    lowMarks.forEach((m) => {
+      const [px, py] = polar(cx, cy, m.r, m.v, lap);
+      markDot(px, py, { fill: "#fff", stroke: RED });
+      callouts.push({ x: px, y: py, color: RED, lines: m.lines, kind: "low" });
     });
 
-    const leftSlots = [68, 148, 236];
-    const rightSlots = [68, 148];
-    let leftI = 0, rightI = 0;
-    lowMarks.forEach((m, idx) => {
-      const [px, py] = polar(cx, cy, m.r, m.v, lap);
-      svg.appendChild(svgEl("circle", { cx: px, cy: py, r: 6, fill: "#fff", stroke: RED, "stroke-width": 2 }));
-      // Origin is exactly at 12 o'clock; pin it left so it does not fight TODAY / 2022 on the right
-      const goLeft = idx === 0 ? true : px < cx;
-      const ay = goLeft ? leftSlots[Math.min(leftI++, leftSlots.length - 1)] : rightSlots[Math.min(rightI++, rightSlots.length - 1)];
-      const ax = goLeft ? 22 : (VW - 22);
-      const anchor = goLeft ? "start" : "end";
-      svgCallout(svg, px, py, ax, ay, m.lines, RED, anchor);
+    // Cycle highs on each ring (2013 top is before the 2015 origin — not on any ring).
+    const tops = data.tops || [];
+    rings.forEach((ring, i) => {
+      const top = tops[i + 1];
+      if (!top) return;
+      const [px, py] = polar(cx, cy, ring.r, ring.climb, lap);
+      markDot(px, py, { fill: GREEN, stroke: "#0c1a14", r: 6, sw: 1.5 });
+      callouts.push({
+        x: px, y: py, color: GREEN, kind: "top",
+        lines: ["Top  ·  " + fmtMDY(top.date) + "  ·  " + fmtUSD(top.price)],
+      });
+    });
+
+    // Halvings that fall on a drawn ring. 2012-11-28 is before the 2015 origin.
+    const halvingEvents = [
+      { date: "2016-07-09", height: 420000, est: false },
+      { date: "2020-05-11", height: 630000, est: false },
+      { date: "2024-04-20", height: 840000, est: false },
+      { date: "2028-04-09", height: 1050000, est: true },
+    ];
+    const lowStarts = useBlocks
+      ? (data.blocks.lows || []).map((l) => l.height)
+      : data.lows.map((l) => l.date);
+    halvingEvents.forEach((hv) => {
+      let ringIndex = -1;
+      let v = null;
+      for (let i = 0; i < rings.length; i++) {
+        const start = lowStarts[i];
+        if (start == null) continue;
+        const next = lowStarts[i + 1];
+        const onThis = useBlocks ? (hv.height >= start) : (hv.date >= start);
+        const onLater = (i < 2 && next != null) && (useBlocks ? hv.height >= next : hv.date >= next);
+        if (onThis && !onLater) {
+          ringIndex = i;
+          v = useBlocks ? (hv.height - start) : daysBetween(start, hv.date);
+        }
+      }
+      if (ringIndex < 0 || v == null) return;
+      const [px, py] = polar(cx, cy, rings[ringIndex].r, v, lap);
+      if (hv.est) {
+        markDiamond(px, py, { s: 7, fill: "none", stroke: ORANGE, sw: 1.7, dash: "3 2" });
+        callouts.push({ x: px, y: py, color: ORANGE, kind: "halving", lines: ["Halving  ·  " + fmtMonYear(hv.date) + "  ·  est."] });
+      } else {
+        markDiamond(px, py, { s: 6, fill: ORANGE, stroke: "#3a2208", sw: 1.2 });
+        callouts.push({ x: px, y: py, color: ORANGE, kind: "halving", lines: ["Halving  ·  " + fmtMonYear(hv.date)] });
+      }
     });
 
     if (todayVal != null) {
-      const [sx, sy] = polar(cx, cy, 232, todayVal, lap);
-      svg.appendChild(svgEl("circle", { cx: sx, cy: sy, r: 9, fill: GOLD, stroke: "#111", "stroke-width": 2, id: "clock-today" }));
-      const todayLab = svgEl("text", { x: cx, y: 28, fill: GOLD, "font-size": 14, "font-weight": 600, "font-family": "Instrument Sans, sans-serif", "text-anchor": "middle", "dominant-baseline": "middle", id: "clock-today-label" });
-      todayLab.textContent = state.mode === "blocks"
-        ? ("TODAY  ·  block +" + fmtInt(todayVal))
-        : ("TODAY  ·  day " + fmtInt(todayVal));
-      svg.appendChild(todayLab);
-      svg.appendChild(svgEl("line", { x1: cx, y1: 40, x2: sx, y2: sy - 10, stroke: GOLD, "stroke-width": 1, opacity: 0.7 }));
+      // Sit just outside the outer ring so the gold "now" mark does not cover the 2026 low.
+      const [sx, sy] = polar(cx, cy, 248, todayVal, lap);
+      markDot(sx, sy, { r: 8, fill: GOLD, stroke: "#111", sw: 2, id: "clock-today" });
+      callouts.push({
+        x: sx, y: sy, color: GOLD, kind: "today", id: "clock-today-label",
+        lines: [useBlocks ? ("TODAY  ·  block +" + fmtInt(todayVal)) : ("TODAY  ·  day " + fmtInt(todayVal))],
+        fontSize: 13,
+      });
     }
 
-    [["1 lap =", GREY, 13, -16], [state.mode === "blocks" ? "212,612 blocks" : "1,434 days", "#fff", 20, 10], [state.mode === "blocks" ? "low → low" : "low → low", GREY, 13, 30]].forEach(([txt, fill, size, dy]) => {
+    layoutClockCallouts(svg, cx, cy, VW, VH, callouts);
+
+    [["1 lap =", GREY, 13, -16], [useBlocks ? "212,612 blocks" : "1,434 days", "#fff", 20, 10], [useBlocks ? "low → low" : "low → low", GREY, 13, 30]].forEach(([txt, fill, size, dy]) => {
       const t = svgEl("text", { x: cx, y: cy + dy, fill, "font-size": size, "font-weight": size > 16 ? 700 : 400, "text-anchor": "middle", "font-family": "Instrument Sans, sans-serif" });
       t.textContent = txt;
       svg.appendChild(t);
     });
 
-    const topsNote = state.mode === "blocks"
-      ? { v: 153768, text: "Tops  153.8–160.9k blk", fill: GREEN, ax: 22, ay: 520 }
-      : { v: 1050, text: "Tops  1,050–1,068d", fill: GREEN, ax: 22, ay: 520 };
-    {
-      const [px, py] = polar(cx, cy, 232, topsNote.v, lap);
-      svgCallout(svg, px, py, topsNote.ax, topsNote.ay, [topsNote.text], topsNote.fill, "start");
-    }
-
     if (animate) requestAnimationFrame(() => drawn.forEach((el, i) => animateStroke(el, 1400, 180 + i * 180)));
 
-    const lows = data.lows, tops = data.tops;
+    const lows = data.lows, allTops = data.tops;
     const joind = (arr) => arr.map((n) => fmtInt(n)).join(" · ");
-    if (state.mode === "blocks") {
+    if (useBlocks) {
       const iv = data.blocks && data.blocks.intervals;
       const l2t = (iv && iv.low_to_top ? iv.low_to_top : []).map((r) => r.blocks);
       const t2l = (iv && iv.top_to_low ? iv.top_to_low : []).map((r) => r.blocks);
@@ -329,8 +521,8 @@
         ["Low → low", joind(l2l.slice(0, -1)) + " blk", "If " + fmtMDY(lows[lows.length - 1].date) + " stands: " + fmtInt(candB) + " blocks"],
       ].map(([l, v, s]) => `<div class="stat"><div class="lbl">${l}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join("");
     } else {
-      const l2t = [0, 1, 2].map((i) => daysBetween(lows[i].date, tops[i + 1].date));
-      const t2l = tops.map((tp, i) => daysBetween(tp.date, lows[i].date));
+      const l2t = [0, 1, 2].map((i) => daysBetween(lows[i].date, allTops[i + 1].date));
+      const t2l = allTops.map((tp, i) => daysBetween(tp.date, lows[i].date));
       const l2l = lows.slice(1).map((lo, i) => daysBetween(lows[i].date, lo.date));
       const candD = l2l[l2l.length - 1];
       const avg = 1434;
@@ -345,6 +537,7 @@
       ].map(([l, v, s]) => `<div class="stat"><div class="lbl">${l}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join("");
     }
   }
+
 
   /* ---------- charts ---------- */
   function drawHalving(animate) {
