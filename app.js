@@ -164,7 +164,7 @@
 
   /* ---------- clock ---------- */
   const ORANGE = "#f7931a";
-  const CLOCK = { vw: 1000, vh: 920, cx: 500, cy: 460 };
+  const CLOCK = { vw: 1100, vh: 940, cx: 540, cy: 480 };
 
   function fmtMonYear(iso) {
     if (!iso) return "—";
@@ -189,11 +189,88 @@
   function clockAngle(x, y, cx, cy) {
     return Math.atan2(x - cx, -(y - cy));
   }
+  function segLength(s) {
+    return Math.hypot(s[2] - s[0], s[3] - s[1]);
+  }
+  function orient(ax, ay, bx, by, cx, cy) {
+    const v = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if (Math.abs(v) < 1e-7) return 0;
+    return v > 0 ? 1 : -1;
+  }
+  function pointOnSeg(ax, ay, bx, by, px, py) {
+    const eps = 1e-6;
+    return px >= Math.min(ax, bx) - eps && px <= Math.max(ax, bx) + eps &&
+      py >= Math.min(ay, by) - eps && py <= Math.max(ay, by) + eps;
+  }
+  function segmentsCross(a, b) {
+    if (segLength(a) < 0.75 || segLength(b) < 0.75) return false;
+    const [x1, y1, x2, y2] = a, [x3, y3, x4, y4] = b;
+    const near = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.75;
+    const A1 = [x1, y1], A2 = [x2, y2], B1 = [x3, y3], B2 = [x4, y4];
+    // Shared endpoints are joints, not crossings.
+    if (near(A1, B1) || near(A1, B2) || near(A2, B1) || near(A2, B2)) return false;
+    const o1 = orient(x1, y1, x2, y2, x3, y3);
+    const o2 = orient(x1, y1, x2, y2, x4, y4);
+    const o3 = orient(x3, y3, x4, y4, x1, y1);
+    const o4 = orient(x3, y3, x4, y4, x2, y2);
+    if (o1 !== 0 && o2 !== 0 && o3 !== 0 && o4 !== 0) return o1 !== o2 && o3 !== o4;
+    // Collinear overlap (interior).
+    if (o1 === 0 && o2 === 0 && o3 === 0 && o4 === 0) {
+      const overlap =
+        (pointOnSeg(x1, y1, x2, y2, x3, y3) && !near(A1, B1) && !near(A2, B1)) ||
+        (pointOnSeg(x1, y1, x2, y2, x4, y4) && !near(A1, B2) && !near(A2, B2)) ||
+        (pointOnSeg(x3, y3, x4, y4, x1, y1) && !near(B1, A1) && !near(B2, A1)) ||
+        (pointOnSeg(x3, y3, x4, y4, x2, y2) && !near(B1, A2) && !near(B2, A2));
+      return overlap;
+    }
+    return false;
+  }
+  function auditLeaderSegments(leaders) {
+    const pairs = [];
+    for (let i = 0; i < leaders.length; i++) {
+      for (let j = i + 1; j < leaders.length; j++) {
+        const A = leaders[i], B = leaders[j];
+        A.segs.forEach((sa, ia) => {
+          B.segs.forEach((sb, ib) => {
+            if (segmentsCross(sa, sb)) {
+              pairs.push({ a: A.name, b: B.name, ia, ib, sa, sb });
+            }
+          });
+        });
+      }
+    }
+    return { count: leaders.length, intersections: pairs.length, pairs };
+  }
+  function publishLeaderAudit(svg, audit) {
+    svg.setAttribute("data-leader-audit", JSON.stringify({
+      mode: state.mode,
+      intersections: audit.intersections,
+      count: audit.count,
+      pairs: audit.pairs,
+    }));
+    let el = document.getElementById("leader-audit");
+    if (!el) {
+      el = document.createElement("pre");
+      el.id = "leader-audit";
+      el.setAttribute("hidden", "");
+      const wrap = $("clock-wrap") || svg.parentNode;
+      if (wrap) wrap.appendChild(el);
+    }
+    el.textContent = JSON.stringify({
+      mode: state.mode,
+      intersections: audit.intersections,
+      count: audit.count,
+      pairs: audit.pairs,
+    });
+  }
+
   function layoutClockCallouts(svg, cx, cy, VW, VH, items) {
     const FONT = 12;
-    const GAP = 11;
-    const PAD = 14;
+    const GAP = 12;
+    const PAD = 18;
     const TOP_BAND = 0.7;
+    const ROUTING_R = 232 + 28;
+    const TRACK_W = 16;
     const recs = items.map((it) => {
       const angle = clockAngle(it.x, it.y, cx, cy);
       let sector;
@@ -206,11 +283,15 @@
         angle, sector, fontSize,
         w: estimateTextWidth(it.lines, fontSize),
         h: boxHeight(it.lines, fontSize),
+        name: (it.lines && it.lines[0]) || it.kind || "mark",
       }, it);
     });
     const groups = { topLeft: [], topRight: [], left: [], right: [] };
     recs.forEach((r) => groups[r.sector].push(r));
 
+    function sortByDotY(list) {
+      list.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+    }
     function packDown(list, y0, xFor, anchor) {
       let y = y0;
       list.forEach((r) => {
@@ -220,81 +301,107 @@
         y = r.ay + r.h / 2 + GAP;
       });
     }
-    function clampRec(r) {
-      if (r.anchor === "end") {
-        if (r.ax - r.w < PAD) r.ax = PAD + r.w;
-        if (r.ax > VW - PAD) r.ax = VW - PAD;
-      } else if (r.anchor === "middle") {
-        if (r.ax - r.w / 2 < PAD) r.ax = PAD + r.w / 2;
-        if (r.ax + r.w / 2 > VW - PAD) r.ax = VW - PAD - r.w / 2;
-      } else {
-        if (r.ax < PAD) r.ax = PAD;
-        if (r.ax + r.w > VW - PAD) r.ax = VW - PAD - r.w;
-      }
-      if (r.ay - r.h / 2 < PAD) r.ay = PAD + r.h / 2;
-      if (r.ay + r.h / 2 > VH - PAD) r.ay = VH - PAD - r.h / 2;
-    }
-
-    // Top clusters: sort by angle so leaders fan and do not cross.
-    // Place each label above its projected point, then stack down if needed.
-    function packTop(list, side) {
-      list.sort((a, b) => a.angle - b.angle);
-      const y0 = PAD + 8;
-      list.forEach((r, i) => {
-        r.anchor = side === "left" ? "end" : "start";
-        const step = 36;
-        if (side === "left") r.ax = cx - 48 - (list.length - 1 - i) * step;
-        else r.ax = cx + 48 + i * step;
-      });
-      packDown(list, y0, (r) => r.ax, list[0] ? list[0].anchor : "start");
-    }
-    if (groups.topLeft.length) packTop(groups.topLeft, "left");
-    if (groups.topRight.length) packTop(groups.topRight, "right");
-
-    function packSide(list, side) {
+    function shiftBlock(list, dy) { list.forEach((r) => { r.ay += dy; }); }
+    function clampBlock(list) {
       if (!list.length) return;
-      // Top-to-bottom along the side, matching visual order so elbows do not cross.
-      if (side === "left") list.sort((a, b) => b.angle - a.angle);
-      else list.sort((a, b) => a.angle - b.angle);
-      const total = list.reduce((s, r) => s + r.h + GAP, 0) - GAP;
-      const midY = list.reduce((s, r) => s + r.y, 0) / list.length;
+      const top = Math.min.apply(null, list.map((r) => r.ay - r.h / 2));
+      if (top < PAD) shiftBlock(list, PAD - top);
+      const bot = Math.max.apply(null, list.map((r) => r.ay + r.h / 2));
+      if (bot > VH - PAD) shiftBlock(list, (VH - PAD) - bot);
+    }
+    function stubAt(r) {
+      return [cx + ROUTING_R * Math.sin(r.angle), cy - ROUTING_R * Math.cos(r.angle)];
+    }
+
+    function placeTop(list, side) {
+      if (!list.length) return;
+      // Vertical label order follows the anchor-dot y. Track x follows
+      // stub x so the fan from the routing circle cannot cross when a
+      // lower dot sits on a ray further to one side (blocks-mode 2018).
+      sortByDotY(list);
+      const n = list.length;
+      const stubs = list.map(stubAt);
+      const anchor = side === "left" ? "end" : "start";
+      // Leftmost stub → leftmost track, rightmost stub → rightmost track.
+      const byStubX = list.slice().sort((a, b) => stubAt(a)[0] - stubAt(b)[0]);
+      const inner = side === "left"
+        ? Math.min.apply(null, stubs.map((s) => s[0])) - 20
+        : Math.max.apply(null, stubs.map((s) => s[0])) + 20;
+      byStubX.forEach((r, k) => {
+        r.style = "top";
+        r.trackX = side === "left"
+          ? inner - (n - 1 - k) * TRACK_W
+          : inner + k * TRACK_W;
+      });
+      packDown(list, PAD + 4, (r) => r.trackX, anchor);
+      clampBlock(list);
+    }
+
+    function placeSide(list, side) {
+      if (!list.length) return;
+      // Labels stay in anchor-dot y order. Tracks are assigned in stub-y
+      // order (lowest stub = outermost track) so outbound horizontals never
+      // have to cross a neighbour's vertical. An inverted item (high dot,
+      // low stub) therefore gets the outside track and climbs around.
+      const stubY = (r) => stubAt(r)[1];
+      const byDot = list.slice().sort((a, b) => (a.y - b.y) || (a.x - b.x));
+      const byStub = list.slice().sort((a, b) => (stubY(a) - stubY(b)) || (a.x - b.x));
+      const n = list.length;
+      const stubs = list.map(stubAt);
+      const anchor = side === "left" ? "end" : "start";
+      const base = side === "left"
+        ? Math.min.apply(null, stubs.map((s) => s[0])) - 22
+        : Math.max.apply(null, stubs.map((s) => s[0])) + 22;
+      byStub.forEach((r, k) => {
+        r.style = "side";
+        r.trackX = side === "left" ? base - k * TRACK_W : base + k * TRACK_W;
+      });
+      const total = byDot.reduce((s, r) => s + r.h + GAP, 0) - GAP;
+      const midY = byDot.reduce((s, r) => s + r.y, 0) / list.length;
       let y0 = midY - total / 2;
       const topLimit = 175;
-      const botLimit = VH - PAD;
       if (y0 < topLimit) y0 = topLimit;
-      if (y0 + total > botLimit) y0 = Math.max(topLimit, botLimit - total);
-      const minX = Math.min.apply(null, list.map((r) => r.x));
-      const maxX = Math.max.apply(null, list.map((r) => r.x));
-      packDown(
-        list,
-        y0,
-        (r) => (side === "left" ? Math.max(PAD + r.w, minX - 16) : Math.min(VW - PAD - 0, maxX + 16)),
-        side === "left" ? "end" : "start"
-      );
+      if (y0 + total > VH - PAD) y0 = Math.max(topLimit, VH - PAD - total);
+      packDown(byDot, y0, (r) => r.trackX, anchor);
+      clampBlock(byDot);
+      // Rewire the group's array to pack order so later logic can ignore it.
     }
-    packSide(groups.left, "left");
-    packSide(groups.right, "right");
 
-    recs.forEach(clampRec);
+    placeTop(groups.topLeft, "left");
+    placeTop(groups.topRight, "right");
+    placeSide(groups.left, "left");
+    placeSide(groups.right, "right");
 
+    const leaders = [];
     recs.forEach((r) => {
-      const dx = r.x - cx, dy = r.y - cy;
-      const dist = Math.hypot(dx, dy) || 1;
-      const stub = 12;
-      const sx = r.x + (dx / dist) * stub;
-      const sy = r.y + (dy / dist) * stub;
-      const d = "M " + r.x.toFixed(1) + " " + r.y.toFixed(1) +
-        " L " + sx.toFixed(1) + " " + sy.toFixed(1) +
-        " L " + r.ax.toFixed(1) + " " + r.ay.toFixed(1);
+      const [sx, sy] = stubAt(r);
+      const segs = [];
+      segs.push([r.x, r.y, sx, sy]);
+      if (r.style === "side") {
+        if (Math.abs(r.trackX - sx) >= 0.75) segs.push([sx, sy, r.trackX, sy]);
+        if (Math.abs(sy - r.ay) >= 0.75) segs.push([r.trackX, sy, r.trackX, r.ay]);
+      } else {
+        if (Math.abs(sx - r.trackX) >= 0.75 || Math.abs(sy - r.ay) >= 0.75) {
+          segs.push([sx, sy, r.trackX, r.ay]);
+        }
+      }
+      r.segs = segs;
+
+      const d = ["M " + r.x.toFixed(1) + " " + r.y.toFixed(1)]
+        .concat(segs.map((s) => "L " + s[2].toFixed(1) + " " + s[3].toFixed(1)))
+        .join(" ");
       svg.appendChild(svgEl("path", {
-        d, fill: "none", stroke: r.color, "stroke-width": 1, opacity: 0.65, "stroke-linejoin": "round",
+        d, fill: "none", stroke: r.color, "stroke-width": 1, opacity: 0.7,
+        "stroke-linejoin": "round", "stroke-linecap": "round",
+        "data-leader": r.name,
       }));
-      const n = r.lines.length;
+
+      const nLines = r.lines.length;
       const halo = "filter: drop-shadow(0 0 5px #080c14) drop-shadow(0 1px 3px #080c14);";
       r.lines.forEach((line, i) => {
-        const attrs = {
+        const t = svgEl("text", {
           x: r.ax,
-          y: r.ay + (i - (n - 1) / 2) * (r.fontSize + 2),
+          y: r.ay + (i - (nLines - 1) / 2) * (r.fontSize + 2),
           fill: r.color,
           "font-size": r.fontSize,
           "font-weight": i === 0 ? 600 : 500,
@@ -302,13 +409,16 @@
           "text-anchor": r.anchor,
           "dominant-baseline": "middle",
           style: halo,
-        };
-        const t = svgEl("text", attrs);
+        });
         if (r.id && i === 0) t.setAttribute("id", r.id);
         t.textContent = line;
         svg.appendChild(t);
       });
+      leaders.push({ name: r.name, kind: r.kind, segs });
     });
+
+    const audit = auditLeaderSegments(leaders);
+    publishLeaderAudit(svg, audit);
   }
 
   function todayProgress() {
