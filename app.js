@@ -1,0 +1,1031 @@
+/* Bitcoin Cycle Lab — live client, no build step */
+(function () {
+  "use strict";
+
+  const GREEN = "#3ecf8e";
+  const RED = "#ff5b6e";
+  const GOLD = "#f0c14b";
+  const GREY = "#8b97a8";
+  const ERA_COLORS = {
+    "2012": "#9aa8bd", "2016": "#6ea8fe", "2020": "#3ecf8e", "2024": "#f7931a",
+    "2013": "#9aa8bd", "2017": "#6ea8fe", "2021": "#3ecf8e", "2025": "#f7931a",
+    "2015": "#9aa8bd", "2018": "#6ea8fe", "2022": "#3ecf8e", "2026": "#f7931a",
+  };
+  const TOP_PX = 126296;
+  const REST_APIS = [
+    { name: "Coinbase", url: "https://api.exchange.coinbase.com/products/BTC-USD/ticker",
+      parse: (j) => ({ price: +j.price, time: j.time ? new Date(j.time) : new Date() }) },
+    { name: "CoinGecko", url: "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
+      parse: (j) => ({ price: +j.bitcoin.usd, time: new Date() }) },
+    { name: "Kraken", url: "https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+      parse: (j) => { const row = j.result.XXBTZUSD || Object.values(j.result)[0]; return { price: +row.c[0], time: new Date() }; } },
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const svgEl = (name, attrs) => {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  const state = {
+    data: null,
+    mode: "days",
+    livePrice: null,
+    liveTime: null,
+    liveSource: null,
+    wsOpen: false,
+    blockHeight: null,
+    blockTime: null,
+    candlesAdded: 0,
+    candleLast: null,
+    mvrvLast: null,
+    lastMarkerAt: 0,
+  };
+
+  function fmtUSD(n, digits) {
+    if (n == null || !isFinite(n)) return "—";
+    const d = digits != null ? digits : (n >= 1000 ? 0 : 2);
+    return "$" + Number(n).toLocaleString("en-US", { maximumFractionDigits: d, minimumFractionDigits: d });
+  }
+  function fmtPct(n, digits) {
+    if (n == null || !isFinite(n)) return "—";
+    return (n > 0 ? "+" : "") + n.toFixed(digits == null ? 1 : digits) + "%";
+  }
+  function fmtInt(n) { return Number(n).toLocaleString("en-US"); }
+  function fmtMDY(iso) {
+    if (!iso) return "—";
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const [y, m, d] = iso.split("-").map(Number);
+    return months[m - 1] + " " + d + " " + y;
+  }
+  function svgCallout(svg, x, y, ax, ay, lines, fill, anchor, fontSize) {
+    const size = fontSize || 12;
+    svg.appendChild(svgEl("line", { x1: x, y1: y, x2: ax, y2: ay, stroke: fill, "stroke-width": 1, opacity: 0.7 }));
+    const halo = "filter: drop-shadow(0 0 5px #080c14) drop-shadow(0 1px 3px #080c14);";
+    const n = lines.length;
+    lines.forEach((line, i) => {
+      const t = svgEl("text", {
+        x: ax,
+        y: ay + (i - (n - 1) / 2) * (size + 2),
+        fill,
+        "font-size": size,
+        "font-weight": i === 0 ? 600 : 500,
+        "font-family": "Instrument Sans, sans-serif",
+        "text-anchor": anchor,
+        "dominant-baseline": "middle",
+        style: halo,
+      });
+      t.textContent = line;
+      svg.appendChild(t);
+    });
+  }
+  function parseISO(s) {
+    const [y, m, d] = s.split("-").map(Number);
+    return Date.UTC(y, m - 1, d);
+  }
+  function isoFromUTC(ms) { return new Date(ms).toISOString().slice(0, 10); }
+  function daysBetween(a, b) { return Math.round((parseISO(b) - parseISO(a)) / 86400000); }
+  function todayISO() {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  }
+  function formatET(date, withSeconds) {
+    const opts = { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" };
+    if (withSeconds) opts.second = "2-digit";
+    return new Intl.DateTimeFormat("en-US", opts).format(date);
+  }
+  function weekEndISO(dateStr) {
+    const [y, m, d] = dateStr.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    const dow = dt.getUTCDay();
+    if (dow !== 0) dt.setUTCDate(dt.getUTCDate() + (7 - dow));
+    return dt.toISOString().slice(0, 10);
+  }
+  function priceNow() {
+    return state.livePrice || (state.data && state.data.today && state.data.today.bitstamp_close);
+  }
+
+  /* ---------- SVG helpers ---------- */
+  function animateStroke(el, ms, delay) {
+    try {
+      const len = el.getTotalLength();
+      el.style.strokeDasharray = String(len);
+      el.style.strokeDashoffset = String(len);
+      el.getBoundingClientRect();
+      el.style.transition = `stroke-dashoffset ${ms}ms cubic-bezier(.22,.7,.2,1) ${delay || 0}ms`;
+      requestAnimationFrame(() => { el.style.strokeDashoffset = "0"; });
+    } catch (e) { /* ignore */ }
+  }
+  function makeChart(svg, opts) {
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    const W = opts.w || 960, H = opts.h || 440;
+    const p = Object.assign({ l: 64, r: 24, t: 24, b: 44 }, opts.pad);
+    const iw = W - p.l - p.r, ih = H - p.t - p.b;
+    const xS = (x) => p.l + ((x - opts.x0) / (opts.x1 - opts.x0)) * iw;
+    const yS = (y) => p.t + ((opts.y1 - y) / (opts.y1 - opts.y0)) * ih;
+    const g = svgEl("g", { class: "plot" });
+    svg.appendChild(g);
+    return { W, H, p, iw, ih, xS, yS, g, svg, x0: opts.x0, x1: opts.x1, y0: opts.y0, y1: opts.y1 };
+  }
+  function drawAxes(ch, xTicks, yTicks, xFmt, yFmt) {
+    xTicks.forEach((x) => {
+      const px = ch.xS(x);
+      ch.g.appendChild(svgEl("line", { x1: px, y1: ch.p.t, x2: px, y2: ch.p.t + ch.ih, class: "grid-line" }));
+      const t = svgEl("text", { x: px, y: ch.p.t + ch.ih + 18, class: "axis-label", "text-anchor": "middle" });
+      t.textContent = xFmt ? xFmt(x) : String(x);
+      ch.g.appendChild(t);
+    });
+    yTicks.forEach((y) => {
+      const py = ch.yS(y);
+      ch.g.appendChild(svgEl("line", { x1: ch.p.l, y1: py, x2: ch.p.l + ch.iw, y2: py, class: "grid-line" }));
+      const t = svgEl("text", { x: ch.p.l - 8, y: py + 4, class: "axis-label", "text-anchor": "end" });
+      t.textContent = yFmt ? yFmt(y) : String(y);
+      ch.g.appendChild(t);
+    });
+  }
+  function pathFrom(pts) {
+    return pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(2) + "," + p[1].toFixed(2)).join(" ");
+  }
+  function polar(cx, cy, r, day, lap) {
+    const th = (2 * Math.PI * day) / lap;
+    return [cx + r * Math.sin(th), cy - r * Math.cos(th)];
+  }
+  function arcPath(cx, cy, r, d0, d1, lap) {
+    const sweep = d1 - d0;
+    if (sweep <= 0) return "";
+    if (sweep / lap > 0.499) {
+      const mid = d0 + sweep / 2;
+      return arcPath(cx, cy, r, d0, mid, lap) + " " + arcPath(cx, cy, r, mid, d1, lap).replace(/^M[^A]+/, "");
+    }
+    const [x0, y0] = polar(cx, cy, r, d0, lap);
+    const [x1, y1] = polar(cx, cy, r, d1, lap);
+    return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+  }
+
+  /* ---------- clock ---------- */
+  function todayProgress() {
+    const data = state.data;
+    if (state.mode === "blocks") {
+      const lowH = data.blocks.clock.rings[2].lowHeight;
+      const h = state.blockHeight;
+      return h ? h - lowH : null;
+    }
+    return daysBetween(data.lows[2].date, todayISO());
+  }
+
+  function drawClock(animate) {
+    const data = state.data;
+    const svg = $("clock");
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    const cx = 450, cy = 420, VW = 900, VH = 820;
+    let lap, rings, todayVal, topLo, topHi;
+    const ringR = [118, 175, 232];
+    if (state.mode === "blocks") {
+      const c = data.blocks.clock;
+      lap = c.lap;
+      rings = c.rings.map((r, i) => Object.assign({ r: ringR[i] }, r));
+      todayVal = todayProgress();
+      topLo = 153768; topHi = 160864;
+    } else {
+      lap = 1434;
+      rings = [
+        { name: "2015–2018", r: ringR[0], climb: 1068, end: daysBetween(data.lows[0].date, data.lows[1].date) },
+        { name: "2018–2022", r: ringR[1], climb: 1061, end: daysBetween(data.lows[1].date, data.lows[2].date) },
+        { name: "2022–now", r: ringR[2], climb: 1050, end: daysBetween(data.lows[2].date, data.lows[3].date) },
+      ];
+      todayVal = todayProgress();
+      topLo = 1050; topHi = 1068;
+    }
+
+    rings.forEach((ring) => {
+      svg.appendChild(svgEl("circle", { cx, cy, r: ring.r, fill: "none", stroke: "#223044", "stroke-width": 18, opacity: 0.7 }));
+    });
+
+    const wedge = [];
+    for (let d = topLo; d <= topHi; d += Math.max(1, Math.round((topHi - topLo) / 24))) {
+      const [x, y] = polar(cx, cy, 268, d, lap);
+      wedge.push((wedge.length ? "L" : "M") + x.toFixed(1) + "," + y.toFixed(1));
+    }
+    const [ix, iy] = polar(cx, cy, 95, topHi, lap);
+    wedge.push("L" + ix.toFixed(1) + "," + iy.toFixed(1));
+    for (let d = topHi; d >= topLo; d -= Math.max(1, Math.round((topHi - topLo) / 24))) {
+      const [x, y] = polar(cx, cy, 95, d, lap);
+      wedge.push("L" + x.toFixed(1) + "," + y.toFixed(1));
+    }
+    wedge.push("Z");
+    svg.appendChild(svgEl("path", { d: wedge.join(" "), fill: GREEN, opacity: 0.09 }));
+
+    const guideLabels = state.mode === "blocks"
+      ? [[0, "LOW"], [lap * 0.25, ""], [lap * 0.5, ""], [lap * 0.75, "~159k blk"]]
+      : [[0, "LOW"], [lap * 0.25, "day ~359"], [lap * 0.5, ""], [lap * 0.75, "day ~1,076"]];
+    guideLabels.forEach(([day, lab]) => {
+      const [x0, y0] = polar(cx, cy, 70, day, lap);
+      const [x1, y1] = polar(cx, cy, 258, day, lap);
+      svg.appendChild(svgEl("line", { x1: x0, y1: y0, x2: x1, y2: y1, stroke: "#223044", "stroke-dasharray": "4 5", "stroke-width": 1 }));
+      if (lab) {
+        const [lx, ly] = polar(cx, cy, 292, day, lap);
+        const t = svgEl("text", { x: lx, y: ly, fill: GREY, "font-family": "IBM Plex Mono, monospace", "font-size": 13, "text-anchor": "middle", "dominant-baseline": "middle" });
+        t.textContent = lab;
+        svg.appendChild(t);
+      }
+    });
+
+    const drawn = [];
+    rings.forEach((ring) => {
+      const climb = svgEl("path", { d: arcPath(cx, cy, ring.r, 0, ring.climb, lap), fill: "none", stroke: GREEN, "stroke-width": 16 });
+      const decl = svgEl("path", { d: arcPath(cx, cy, ring.r, ring.climb, ring.end, lap), fill: "none", stroke: RED, "stroke-width": 16 });
+      svg.appendChild(climb); svg.appendChild(decl);
+      drawn.push(climb, decl);
+      if (ring.name === "2022–now" && todayVal != null && todayVal > ring.end) {
+        const tail = svgEl("path", { d: arcPath(cx, cy, ring.r, ring.end, todayVal, lap), fill: "none", stroke: GREY, "stroke-width": 16, opacity: 0.75 });
+        svg.appendChild(tail);
+        drawn.push(tail);
+      }
+      const [tx, ty] = polar(cx, cy, ring.r, ring.climb, lap);
+      svg.appendChild(svgEl("circle", { cx: tx, cy: ty, r: 6, fill: "#fff", stroke: GREEN, "stroke-width": 2 }));
+      const [nx, ny] = polar(cx, cy, ring.r, lap / 2, lap);
+      const label = svgEl("text", { x: nx, y: ny, fill: "#fff", "font-size": 13, "font-weight": 600, "font-family": "Instrument Sans, sans-serif", "text-anchor": "middle", "dominant-baseline": "middle", style: "filter: drop-shadow(0 0 5px #080c14) drop-shadow(0 1px 3px #080c14);" });
+      label.textContent = ring.name;
+      svg.appendChild(label);
+    });
+
+    const fmtProg = (v) => state.mode === "blocks" ? (fmtInt(v) + " blk") : ("day " + fmtInt(v));
+    const lowMarks = [];
+    // 2015 origin sits inside the first ring at 12 o'clock so it does not collide with the 2018 end-of-ring dot
+    lowMarks.push({
+      low: data.lows[0],
+      v: 0,
+      r: 80,
+      lines: [
+        data.lows[0].cycle + " low  ·  " + fmtMDY(data.lows[0].date),
+        fmtUSD(data.lows[0].price) + "  ·  clock origin",
+      ],
+    });
+    rings.forEach((ring, i) => {
+      const low = data.lows[i + 1];
+      if (!low) return;
+      const unconfirmed = low.confirmed === false;
+      const lines = [
+        low.cycle + (unconfirmed ? " candidate low" : " low") + "  ·  " + fmtMDY(low.date),
+        fmtUSD(low.price) + "  ·  " + fmtProg(ring.end) + (unconfirmed ? "  ·  unconfirmed" : ""),
+      ];
+      lowMarks.push({ low, v: ring.end, r: ring.r, lines });
+    });
+
+    const leftSlots = [68, 148, 236];
+    const rightSlots = [68, 148];
+    let leftI = 0, rightI = 0;
+    lowMarks.forEach((m, idx) => {
+      const [px, py] = polar(cx, cy, m.r, m.v, lap);
+      svg.appendChild(svgEl("circle", { cx: px, cy: py, r: 6, fill: "#fff", stroke: RED, "stroke-width": 2 }));
+      // Origin is exactly at 12 o'clock; pin it left so it does not fight TODAY / 2022 on the right
+      const goLeft = idx === 0 ? true : px < cx;
+      const ay = goLeft ? leftSlots[Math.min(leftI++, leftSlots.length - 1)] : rightSlots[Math.min(rightI++, rightSlots.length - 1)];
+      const ax = goLeft ? 22 : (VW - 22);
+      const anchor = goLeft ? "start" : "end";
+      svgCallout(svg, px, py, ax, ay, m.lines, RED, anchor);
+    });
+
+    if (todayVal != null) {
+      const [sx, sy] = polar(cx, cy, 232, todayVal, lap);
+      svg.appendChild(svgEl("circle", { cx: sx, cy: sy, r: 9, fill: GOLD, stroke: "#111", "stroke-width": 2, id: "clock-today" }));
+      const todayLab = svgEl("text", { x: cx, y: 28, fill: GOLD, "font-size": 14, "font-weight": 600, "font-family": "Instrument Sans, sans-serif", "text-anchor": "middle", "dominant-baseline": "middle", id: "clock-today-label" });
+      todayLab.textContent = state.mode === "blocks"
+        ? ("TODAY  ·  block +" + fmtInt(todayVal))
+        : ("TODAY  ·  day " + fmtInt(todayVal));
+      svg.appendChild(todayLab);
+      svg.appendChild(svgEl("line", { x1: cx, y1: 40, x2: sx, y2: sy - 10, stroke: GOLD, "stroke-width": 1, opacity: 0.7 }));
+    }
+
+    [["1 lap =", GREY, 13, -16], [state.mode === "blocks" ? "212,612 blocks" : "1,434 days", "#fff", 20, 10], [state.mode === "blocks" ? "low → low" : "low → low", GREY, 13, 30]].forEach(([txt, fill, size, dy]) => {
+      const t = svgEl("text", { x: cx, y: cy + dy, fill, "font-size": size, "font-weight": size > 16 ? 700 : 400, "text-anchor": "middle", "font-family": "Instrument Sans, sans-serif" });
+      t.textContent = txt;
+      svg.appendChild(t);
+    });
+
+    const topsNote = state.mode === "blocks"
+      ? { v: 153768, text: "Tops  153.8–160.9k blk", fill: GREEN, ax: 22, ay: 520 }
+      : { v: 1050, text: "Tops  1,050–1,068d", fill: GREEN, ax: 22, ay: 520 };
+    {
+      const [px, py] = polar(cx, cy, 232, topsNote.v, lap);
+      svgCallout(svg, px, py, topsNote.ax, topsNote.ay, [topsNote.text], topsNote.fill, "start");
+    }
+
+    if (animate) requestAnimationFrame(() => drawn.forEach((el, i) => animateStroke(el, 1400, 180 + i * 180)));
+
+    const lows = data.lows, tops = data.tops;
+    const joind = (arr) => arr.map((n) => fmtInt(n)).join(" · ");
+    if (state.mode === "blocks") {
+      const iv = data.blocks && data.blocks.intervals;
+      const l2t = (iv && iv.low_to_top ? iv.low_to_top : []).map((r) => r.blocks);
+      const t2l = (iv && iv.top_to_low ? iv.top_to_low : []).map((r) => r.blocks);
+      const l2l = (iv && iv.low_to_low ? iv.low_to_low : []).map((r) => r.blocks);
+      const candB = l2l[l2l.length - 1];
+      const priorClimb = (l2t.length >= 2) ? Math.min(l2t[l2t.length - 2], l2t[l2t.length - 3] || l2t[l2t.length - 2]) : null;
+      const climbEarly = (priorClimb != null && l2t.length) ? (priorClimb - l2t[l2t.length - 1]) : null;
+      $("clock-stats").innerHTML = [
+        ["Low → top", joind(l2t) + " blk", climbEarly != null ? ("2025 climb was " + fmtInt(climbEarly) + " blocks early vs the prior window") : ""],
+        ["Top → next low", joind(t2l.slice(0, -1)) + " blk", "Candidate 2026 low at " + fmtInt(t2l[t2l.length - 1]) + " blocks — unconfirmed"],
+        ["Low → low", joind(l2l.slice(0, -1)) + " blk", "If " + fmtMDY(lows[lows.length - 1].date) + " stands: " + fmtInt(candB) + " blocks"],
+      ].map(([l, v, s]) => `<div class="stat"><div class="lbl">${l}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join("");
+    } else {
+      const l2t = [0, 1, 2].map((i) => daysBetween(lows[i].date, tops[i + 1].date));
+      const t2l = tops.map((tp, i) => daysBetween(tp.date, lows[i].date));
+      const l2l = lows.slice(1).map((lo, i) => daysBetween(lows[i].date, lo.date));
+      const candD = l2l[l2l.length - 1];
+      const avg = 1434;
+      const delta = candD - avg;
+      const deltaTxt = delta === 0
+        ? "in line with the 1,434-day average"
+        : (fmtInt(Math.abs(delta)) + (delta > 0 ? " days past the 1,434-day average" : " days early"));
+      $("clock-stats").innerHTML = [
+        ["Low → top", joind(l2t) + " days", "2025 top was 11 days early vs the prior window"],
+        ["Top → next low", joind(t2l.slice(0, -1)) + " days", "Candidate 2026 low at " + fmtInt(t2l[t2l.length - 1]) + " days — unconfirmed"],
+        ["Low → low", joind(l2l.slice(0, -1)) + " days", "If " + fmtMDY(lows[lows.length - 1].date) + " stands: " + fmtInt(candD) + " days, " + deltaTxt],
+      ].map(([l, v, s]) => `<div class="stat"><div class="lbl">${l}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join("");
+    }
+  }
+
+  /* ---------- charts ---------- */
+  function drawHalving(animate) {
+    const data = state.data;
+    const svg = $("halving");
+    const useBlocks = state.mode === "blocks";
+    const series = data.halving_paths.map((hp) => {
+      if (!hp.path.length) return null;
+      const zero = hp.path.find((p) => p.d === 0);
+      const base = hp.base || (zero && zero.c) || hp.path[0].c;
+      return {
+        era: hp.era, halving: hp.halving, color: ERA_COLORS[hp.era], base,
+        pts: hp.path.map((p) => ({
+          x: useBlocks ? (p.b != null ? p.b : (p.d >= 0 ? Math.round(p.d * 144.5) : null)) : p.d,
+          d: p.d, b: p.b, date: p.date, c: p.c, mult: p.c / base,
+        })).filter((p) => p.x != null),
+      };
+    }).filter(Boolean);
+
+    const x0 = useBlocks ? 0 : -600, x1 = useBlocks ? 140000 : 1460;
+    const y0 = Math.log10(useBlocks ? 0.35 : 0.15), y1 = Math.log10(useBlocks ? 120 : 50);
+    const ch = makeChart(svg, { w: 960, h: 460, x0, x1, y0, y1, pad: { l: 72, r: 18, t: 28, b: 46 } });
+    const band = (a, b, color, alpha) => {
+      ch.g.appendChild(svgEl("rect", { x: ch.xS(a), y: ch.p.t, width: Math.max(1, ch.xS(b) - ch.xS(a)), height: ch.ih, fill: color, opacity: alpha || 0.12 }));
+    };
+    if (useBlocks) { band(77901, 79774, GREEN); band(128910, 134133, RED); }
+    else {
+      band(-542, -513, "#b794f4", 0.16);
+      band(526, 548, GREEN);
+      band(908, 937, GOLD, 0.14);
+    }
+
+    const xTicks = useBlocks ? [0, 21000, 62280, 79000, 105000, 140000] : [-542, 0, 534, 802, 933, 1200, 1460];
+    drawAxes(ch, xTicks, [0.5, 1, 2, 5, 10, 20, 50, 100].map(Math.log10),
+      (x) => useBlocks ? (x >= 1000 ? Math.round(x / 1000) + "k" : String(x)) : String(x),
+      (y) => { const m = Math.pow(10, y); return (m >= 1 ? m.toFixed(0) : m.toFixed(1)) + "×"; });
+
+    const labelBand = (x, text, fill) => {
+      const t = svgEl("text", { x: ch.xS(x), y: ch.p.t + 14, fill, "font-size": 10, "text-anchor": "middle", "font-family": "IBM Plex Mono, monospace" });
+      t.textContent = text;
+      ch.g.appendChild(t);
+    };
+    if (useBlocks) {
+      labelBand(78800, "TOP WINDOW 77.9–79.8k blk", GREEN);
+      labelBand(131500, "LOW WINDOW 128.9–134.1k", RED);
+    } else {
+      labelBand(-527, "LOW BEFORE H  513–542d", "#d6bcfa");
+      labelBand(537, "TOP  526–548d", GREEN);
+      labelBand(922, "NEXT LOW  15 Oct–13 Nov", GOLD);
+    }
+
+    const paths = [];
+    series.forEach((s) => {
+      const pts = s.pts.filter((p) => p.x >= x0 && p.x <= x1).map((p) => [ch.xS(p.x), ch.yS(Math.log10(Math.max(p.mult, 0.2)))]);
+      const line = svgEl("path", { d: pathFrom(pts), fill: "none", stroke: s.color, "stroke-width": s.era === "2024" ? 2.6 : 1.8, opacity: s.era === "2012" ? 0.55 : 0.95 });
+      ch.g.appendChild(line);
+      paths.push(line);
+    });
+
+    const topX = useBlocks ? { "2012": 62280, "2016": 79774, "2020": 79067, "2024": 77901 } : { "2012": 367, "2016": 526, "2020": 548, "2024": 534 };
+    series.forEach((s) => {
+      const tx = topX[s.era];
+      const pt = s.pts.reduce((best, p) => Math.abs(p.x - tx) < Math.abs(best.x - tx) ? p : best, s.pts[0]);
+      if (pt) ch.g.appendChild(svgEl("circle", { cx: ch.xS(pt.x), cy: ch.yS(Math.log10(pt.mult)), r: 4.5, fill: s.color, stroke: "#080c14", "stroke-width": 1.5 }));
+    });
+
+    data.halvings.forEach((h, i) => {
+      const low = data.lows[i];
+      const s = series.find((row) => row.era === h.name);
+      if (!low || !s) return;
+      const x = useBlocks
+        ? (data.blocks.lows[i].height - data.blocks.halvings[i].height)
+        : daysBetween(h.date, low.date);
+      const mult = low.price / s.base;
+      if (x < x0 || x > x1 || !(mult > 0)) return;
+      const px = ch.xS(x);
+      const py = ch.yS(Math.log10(Math.max(mult, 0.2)));
+      ch.g.appendChild(svgEl("circle", { cx: px, cy: py, r: 4.5, fill: RED, stroke: "#080c14", "stroke-width": 1.5 }));
+      const tag = useBlocks
+        ? (fmtInt(Math.round(x)) + " blk")
+        : (fmtInt(x) + "d after H");
+      const prefix = low.confirmed === false ? low.cycle + " candidate low" : low.cycle + " low";
+      const goLeft = px > 700;
+      svgCallout(svg, px, py, px + (goLeft ? -8 : 8), py - 10, [
+        prefix + "  ·  " + fmtMDY(low.date),
+        fmtUSD(low.price) + "  ·  " + tag,
+      ], RED, goLeft ? "end" : "start", 10);
+    });
+
+    const cur = series.find((s) => s.era === "2024");
+    if (cur) {
+      const price = priceNow() || cur.pts[cur.pts.length - 1].c;
+      const mult = price / cur.base;
+      const x = useBlocks && state.blockHeight ? state.blockHeight - 840000 : daysBetween(cur.halving, todayISO());
+      ch.g.appendChild(svgEl("circle", { cx: ch.xS(Math.min(Math.max(x, x0), x1)), cy: ch.yS(Math.log10(Math.max(mult, 0.2))), r: 6, fill: GOLD, stroke: "#111", "stroke-width": 1.5, id: "halving-today" }));
+    }
+
+    $("halving-legend").innerHTML = series.map((s) => `<span><i style="background:${s.color}"></i>${s.era} era · halved ${s.halving}</span>`).join("") + `<span><i style="background:${RED}"></i>cycle lows</span>` + `<span><i style="background:${GOLD}"></i>today</span>`;
+
+    const tip = $("halving-tip");
+    const overlay = svgEl("rect", { x: ch.p.l, y: ch.p.t, width: ch.iw, height: ch.ih, fill: "transparent" });
+    ch.g.appendChild(overlay);
+    overlay.addEventListener("mousemove", (ev) => {
+      const rect = svg.getBoundingClientRect();
+      const xPx = (ev.clientX - rect.left) * (960 / rect.width);
+      const xv = (xPx - ch.p.l) / ch.iw * (x1 - x0) + x0;
+      const rows = series.map((s) => {
+        const pt = s.pts.reduce((best, p) => Math.abs(p.x - xv) < Math.abs(best.x - xv) ? p : best, s.pts[0]);
+        return `${s.era}: ${pt.mult.toFixed(2)}×  (${fmtUSD(pt.c)})`;
+      });
+      tip.hidden = false;
+      tip.style.left = (ev.clientX - $("halving-wrap").getBoundingClientRect().left) + "px";
+      tip.style.top = (ev.clientY - $("halving-wrap").getBoundingClientRect().top) + "px";
+      tip.innerHTML = `<strong>${useBlocks ? ("+" + fmtInt(Math.round(xv)) + " blk") : ("Day " + Math.round(xv))}</strong><br>` + rows.join("<br>");
+    });
+    overlay.addEventListener("mouseleave", () => { tip.hidden = true; });
+    if (animate) paths.forEach((el, i) => animateStroke(el, 1600, i * 160));
+  }
+
+  function drawDrawdown(animate) {
+    const data = state.data;
+    const svg = $("drawdown");
+    const x0 = 0, x1 = 450, y0 = -95, y1 = 5;
+    const ch = makeChart(svg, { w: 960, h: 440, x0, x1, y0, y1, pad: { l: 58, r: 20, t: 18, b: 50 } });
+    const candDd = (data.patterns.drawdowns || [])[3];
+    const candDay = candDd ? daysBetween(data.tops[3].date, data.lows[3].date) : 411;
+    const candPct = candDd ? Math.round(candDd.drawdown_pct) : -56;
+    const xTicks = [0, 90, 180, 360, 410, candDay, 450].filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b);
+    const yTicks = [0, -20, -40, candPct, -77, -87].filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => b - a);
+    drawAxes(ch, xTicks, yTicks, (x) => String(x), (y) => y + "%");
+    const paths = [];
+    data.top_dd_paths.forEach((tp) => {
+      const pts = tp.path.filter((p) => p.d <= x1).map((p) => [ch.xS(p.d), ch.yS(p.dd_close)]);
+      const line = svgEl("path", { d: pathFrom(pts), fill: "none", stroke: ERA_COLORS[tp.cycle], "stroke-width": tp.cycle === "2025" ? 2.6 : 1.8 });
+      ch.g.appendChild(line);
+      paths.push(line);
+    });
+    (data.patterns.drawdowns || []).forEach((row, i) => {
+      const top = data.tops[i];
+      const low = data.lows[i];
+      if (!top || !low) return;
+      const d = daysBetween(top.date, low.date);
+      if (d < x0 || d > x1) return;
+      const px = ch.xS(d);
+      const py = ch.yS(row.drawdown_pct);
+      ch.g.appendChild(svgEl("circle", { cx: px, cy: py, r: 4.5, fill: RED, stroke: "#080c14", "stroke-width": 1.5 }));
+      const prefix = low.confirmed === false ? low.cycle + " candidate low" : low.cycle + " low";
+      const lines = [
+        prefix + "  ·  " + fmtMDY(low.date),
+        fmtUSD(low.price) + "  ·  " + row.drawdown_pct.toFixed(1) + "%  ·  day " + fmtInt(d),
+      ];
+      // Two-line labels, fanned so the 2015/2018/2022 troughs at the right edge do not overflow or overlap
+      const layouts = [
+        { dx: -8, dy: -16, anchor: "end" },    // 2015: above-left (dot is near the right edge)
+        { dx: -8, dy: 22, anchor: "end" },     // 2018: below-left
+        { dx: -8, dy: -28, anchor: "end" },    // 2022: further above-left
+        { dx: -8, dy: -18, anchor: "end" },    // 2026 candidate: above-left (may sit near the right edge)
+      ];
+      const off = layouts[i] || { dx: 8, dy: -12, anchor: "start" };
+      svgCallout(svg, px, py, px + off.dx, py + off.dy, lines, RED, off.anchor, 10);
+    });
+
+    const day = daysBetween("2025-10-06", todayISO());
+    const dd = (priceNow() / TOP_PX - 1) * 100;
+    ch.g.appendChild(svgEl("circle", { cx: ch.xS(Math.min(day, x1)), cy: ch.yS(dd), r: 6, fill: GOLD, stroke: "#111", "stroke-width": 1.5, id: "dd-today" }));
+    $("dd-legend").innerHTML = data.top_dd_paths.map((tp) => `<span><i style="background:${ERA_COLORS[tp.cycle]}"></i>${tp.cycle} top · ${tp.top} · ${fmtUSD(tp.top_price)}</span>`).join("") + `<span><i style="background:${RED}"></i>cycle lows</span>` + `<span><i style="background:${GOLD}"></i>today ${fmtPct(dd)}</span>`;
+    const tip = $("dd-tip");
+    const overlay = svgEl("rect", { x: ch.p.l, y: ch.p.t, width: ch.iw, height: ch.ih, fill: "transparent" });
+    ch.g.appendChild(overlay);
+    overlay.addEventListener("mousemove", (ev) => {
+      const rect = svg.getBoundingClientRect();
+      const xPx = (ev.clientX - rect.left) * (960 / rect.width);
+      const d = Math.round((xPx - ch.p.l) / ch.iw * (x1 - x0) + x0);
+      const rows = data.top_dd_paths.map((tp) => {
+        const pt = tp.path.reduce((best, p) => Math.abs(p.d - d) < Math.abs(best.d - d) ? p : best, tp.path[0]);
+        return `${tp.cycle}: ${pt.dd_close.toFixed(1)}% close / ${pt.dd_low.toFixed(1)}% wick`;
+      });
+      tip.hidden = false;
+      tip.style.left = (ev.clientX - $("dd-wrap").getBoundingClientRect().left) + "px";
+      tip.style.top = (ev.clientY - $("dd-wrap").getBoundingClientRect().top) + "px";
+      tip.innerHTML = `<strong>Day ${d} after top</strong><br>` + rows.join("<br>");
+    });
+    overlay.addEventListener("mouseleave", () => { tip.hidden = true; });
+    if (animate) paths.forEach((el, i) => animateStroke(el, 1500, i * 140));
+  }
+
+  function currentWMA() {
+    const weeks = state.data.weeklyCloses.map((w) => ({ date: w.date, close: w.close }));
+    const px = priceNow();
+    if (px && weeks.length) {
+      const we = weekEndISO(todayISO());
+      const last = weeks[weeks.length - 1];
+      if (last.date === we) last.close = px;
+      else if (last.date < we) weeks.push({ date: we, close: px });
+    }
+    const slice = weeks.slice(-200);
+    const wma = slice.reduce((s, w) => s + w.close, 0) / slice.length;
+    return { wma, weeks };
+  }
+
+  function drawWMA(animate) {
+    const data = state.data;
+    const svg = $("wma");
+    const { wma, weeks } = currentWMA();
+    const rows = weeks.map((w) => ({ date: w.date, close: w.close, wma: null }));
+    // reuse stored wma for historical weeks; last point uses live wma
+    const stored = {};
+    data.wma200_weekly.forEach((w) => { stored[w.date] = w; });
+    rows.forEach((r) => {
+      if (stored[r.date]) r.wma = stored[r.date].wma;
+    });
+    rows[rows.length - 1].wma = wma;
+    // fill missing wma via fallback to stored neighbor
+    const usable = rows.filter((r) => r.wma);
+    if (!usable.length) return;
+    const x0 = parseISO(usable[0].date);
+    const x1 = parseISO(usable[usable.length - 1].date);
+    const y0 = Math.log10(0.45), y1v = Math.log10(18);
+    const ch = makeChart(svg, { w: 960, h: 440, x0, x1, y0, y1: y1v, pad: { l: 54, r: 16, t: 18, b: 42 } });
+    const years = [];
+    for (let y = 2016; y <= 2026; y += 2) years.push(Date.UTC(y, 0, 1));
+    drawAxes(ch, years, [0.5, 1, 2, 4, 8, 16].map(Math.log10), (x) => String(new Date(x).getUTCFullYear()), (y) => {
+      const m = Math.pow(10, y); return (m >= 1 ? m.toFixed(0) : m.toFixed(1)) + "×";
+    });
+    const zb0 = ch.yS(Math.log10(1.05)), zb1 = ch.yS(Math.log10(0.95));
+    ch.g.appendChild(svgEl("rect", { x: ch.p.l, y: zb0, width: ch.iw, height: zb1 - zb0, fill: GREEN, opacity: 0.12 }));
+    ch.g.appendChild(svgEl("line", { x1: ch.p.l, y1: ch.yS(Math.log10(1)), x2: ch.p.l + ch.iw, y2: ch.yS(Math.log10(1)), stroke: GREEN, "stroke-width": 1.2, "stroke-dasharray": "5 4" }));
+    const pts = usable.map((r) => [ch.xS(parseISO(r.date)), ch.yS(Math.log10(Math.max(r.close / r.wma, 0.4)))]);
+    const line = svgEl("path", { d: pathFrom(pts), fill: "none", stroke: "#e9eef6", "stroke-width": 1.8 });
+    ch.g.appendChild(line);
+    const wmaMarks = [];
+    (data.tops || []).forEach((tp) => wmaMarks.push([tp.date, GREEN]));
+    (data.lows || []).forEach((lo) => wmaMarks.push([lo.date, RED]));
+    wmaMarks.forEach(([date, color]) => {
+      const row = usable.reduce((best, r) => Math.abs(parseISO(r.date) - parseISO(date)) < Math.abs(parseISO(best.date) - parseISO(date)) ? r : best, usable[0]);
+      ch.g.appendChild(svgEl("circle", { cx: ch.xS(parseISO(row.date)), cy: ch.yS(Math.log10(row.close / row.wma)), r: 4.5, fill: color, stroke: "#080c14", "stroke-width": 1.2 }));
+    });
+    const px = priceNow();
+    ch.g.appendChild(svgEl("circle", { cx: ch.xS(parseISO(todayISO())), cy: ch.yS(Math.log10(px / wma)), r: 6, fill: GOLD, stroke: "#111", "stroke-width": 1.5, id: "wma-today" }));
+    const tip = $("wma-tip");
+    const overlay = svgEl("rect", { x: ch.p.l, y: ch.p.t, width: ch.iw, height: ch.ih, fill: "transparent" });
+    ch.g.appendChild(overlay);
+    overlay.addEventListener("mousemove", (ev) => {
+      const rect = svg.getBoundingClientRect();
+      const xPx = (ev.clientX - rect.left) * (960 / rect.width);
+      const t = (xPx - ch.p.l) / ch.iw * (x1 - x0) + x0;
+      const row = usable.reduce((best, r) => Math.abs(parseISO(r.date) - t) < Math.abs(parseISO(best.date) - t) ? r : best, usable[0]);
+      tip.hidden = false;
+      tip.style.left = (ev.clientX - $("wma-wrap").getBoundingClientRect().left) + "px";
+      tip.style.top = (ev.clientY - $("wma-wrap").getBoundingClientRect().top) + "px";
+      tip.innerHTML = `<strong>${row.date}</strong><br>${(row.close / row.wma).toFixed(2)}×  ·  close ${fmtUSD(row.close)} / 200w ${fmtUSD(row.wma)}`;
+    });
+    overlay.addEventListener("mouseleave", () => { tip.hidden = true; });
+    if (animate) animateStroke(line, 1800, 80);
+  }
+
+  function drawOscillator(kind, animate) {
+    const series = state.data[kind];
+    const svg = $(kind);
+    if (!series || !series.dates.length) return;
+    const xs = series.dates.map(parseISO);
+    const ys = series.values;
+    const x0 = xs[0], x1 = xs[xs.length - 1];
+    const log = kind === "puell";
+    const ymin = log ? Math.log10(0.2) : 0;
+    const ymax = log ? Math.log10(12) : 6;
+    const yVal = (v) => log ? Math.log10(Math.max(v, 0.15)) : v;
+    const ch = makeChart(svg, { w: 960, h: 440, x0, x1, y0: ymin, y1: ymax, pad: { l: 54, r: 16, t: 18, b: 42 } });
+    const years = [];
+    for (let y = 2012; y <= 2026; y += 2) years.push(Date.UTC(y, 0, 1));
+    const yTicks = log ? [0.25, 0.5, 1, 2, 4, 8].map(Math.log10) : [0, 1, 2, 3, 4, 5];
+    drawAxes(ch, years, yTicks, (x) => String(new Date(x).getUTCFullYear()), (y) => {
+      const v = log ? Math.pow(10, y) : y;
+      return v >= 1 ? v.toFixed(0) : v.toFixed(1);
+    });
+    if (kind === "mvrv") {
+      ch.g.appendChild(svgEl("rect", { x: ch.p.l, y: ch.yS(0.8), width: ch.iw, height: ch.yS(0) - ch.yS(0.8), fill: GREEN, opacity: 0.08 }));
+      ch.g.appendChild(svgEl("line", { x1: ch.p.l, y1: ch.yS(1), x2: ch.p.l + ch.iw, y2: ch.yS(1), stroke: GREEN, "stroke-width": 1.2, "stroke-dasharray": "5 4" }));
+    } else {
+      ch.g.appendChild(svgEl("rect", { x: ch.p.l, y: ch.yS(yVal(0.5)), width: ch.iw, height: ch.yS(yVal(0.2)) - ch.yS(yVal(0.5)), fill: GREEN, opacity: 0.08 }));
+    }
+    const pts = xs.map((x, i) => [ch.xS(x), ch.yS(yVal(ys[i]))]);
+    const line = svgEl("path", { d: pathFrom(pts), fill: "none", stroke: kind === "mvrv" ? "#6ea8fe" : "#f0c14b", "stroke-width": 1.7 });
+    ch.g.appendChild(line);
+    (series.at.tops || []).forEach((m) => {
+      if (m.value == null) return;
+      ch.g.appendChild(svgEl("circle", { cx: ch.xS(parseISO(m.date)), cy: ch.yS(yVal(m.value)), r: 4.5, fill: GREEN, stroke: "#080c14", "stroke-width": 1.2 }));
+    });
+    (series.at.lows || []).forEach((m) => {
+      if (m.value == null) return;
+      ch.g.appendChild(svgEl("circle", { cx: ch.xS(parseISO(m.date)), cy: ch.yS(yVal(m.value)), r: 4.5, fill: RED, stroke: "#080c14", "stroke-width": 1.2 }));
+    });
+    const lastX = xs[xs.length - 1], lastY = ys[ys.length - 1];
+    ch.g.appendChild(svgEl("circle", { cx: ch.xS(lastX), cy: ch.yS(yVal(lastY)), r: 6, fill: GOLD, stroke: "#111", "stroke-width": 1.5, id: kind + "-today" }));
+    $(kind + "-legend").innerHTML = `<span><i style="background:${kind === "mvrv" ? "#6ea8fe" : "#f0c14b"}"></i>${kind === "mvrv" ? "MVRV" : "Puell"} · last ${series.lastDate} · ${lastY.toFixed(2)}</span><span><i style="background:${GREEN}"></i>cycle tops</span><span><i style="background:${RED}"></i>cycle lows</span>`;
+    const tip = $(kind + "-tip");
+    const overlay = svgEl("rect", { x: ch.p.l, y: ch.p.t, width: ch.iw, height: ch.ih, fill: "transparent" });
+    ch.g.appendChild(overlay);
+    overlay.addEventListener("mousemove", (ev) => {
+      const rect = svg.getBoundingClientRect();
+      const xPx = (ev.clientX - rect.left) * (960 / rect.width);
+      const t = (xPx - ch.p.l) / ch.iw * (x1 - x0) + x0;
+      let best = 0, bestD = Infinity;
+      xs.forEach((x, i) => { const d = Math.abs(x - t); if (d < bestD) { bestD = d; best = i; } });
+      tip.hidden = false;
+      tip.style.left = (ev.clientX - $(kind + "-wrap").getBoundingClientRect().left) + "px";
+      tip.style.top = (ev.clientY - $(kind + "-wrap").getBoundingClientRect().top) + "px";
+      tip.innerHTML = `<strong>${series.dates[best]}</strong><br>${ys[best].toFixed(3)}`;
+    });
+    overlay.addEventListener("mouseleave", () => { tip.hidden = true; });
+    if (animate) animateStroke(line, 1800, 60);
+  }
+
+  function refreshCandidateLow() {
+    const data = state.data;
+    if (!data || !data.lows || !data.tops) return false;
+    const cand = data.lows[data.lows.length - 1];
+    const top = data.tops[data.tops.length - 1];
+    if (!cand || !top || cand.confirmed !== false) return false;
+    let bestDate = cand.date, bestPx = cand.price;
+    const consider = (date, lo) => {
+      if (!date || lo == null || !isFinite(lo) || date < top.date) return;
+      if (lo < bestPx - 1e-8 || (Math.abs(lo - bestPx) < 1e-8 && date < bestDate)) {
+        bestPx = lo;
+        bestDate = date;
+      }
+    };
+    const era = (data.halving_paths || []).find((h) => h.era === "2024");
+    (era && era.path ? era.path : []).forEach((p) => consider(p.date, p.l));
+    const dd = (data.top_dd_paths || []).find((row) => row.cycle === top.cycle);
+    (dd && dd.path ? dd.path : []).forEach((p) => {
+      const lo = p.l != null ? p.l : (p.dd_low != null ? top.price * (1 + p.dd_low / 100) : null);
+      consider(p.date, lo);
+    });
+    if (Math.abs(bestPx - cand.price) < 1e-8 && bestDate === cand.date) return false;
+    cand.date = bestDate;
+    cand.price = bestPx;
+    cand.src = "coinbase";
+    cand.note = "candidate / unconfirmed; lowest Coinbase daily wick since the 2025-10-06 top";
+    if (data.today) data.today.days_since_2026_candidate_low = daysBetween(bestDate, todayISO());
+    const pat = data.patterns || {};
+    const last = (arr) => (arr && arr.length ? arr[arr.length - 1] : null);
+    const l2l = last(pat.low_to_low);
+    if (l2l) {
+      l2l.to = bestDate;
+      l2l.days = daysBetween(l2l.from || data.lows[data.lows.length - 2].date, bestDate);
+      l2l.confirmed = false;
+    }
+    const t2l = last(pat.top_to_low);
+    if (t2l) {
+      if (t2l.to !== undefined) t2l.to = bestDate;
+      if (t2l.low !== undefined) t2l.low = bestDate;
+      t2l.days = daysBetween(t2l.from || t2l.top || top.date, bestDate);
+      if (t2l.low_price !== undefined) t2l.low_price = bestPx;
+    }
+    const h2l = last(pat.halving_to_low);
+    if (h2l) {
+      h2l.low = bestDate;
+      h2l.days = daysBetween(h2l.halving || data.halvings[data.halvings.length - 1].date, bestDate);
+      h2l.low_price = bestPx;
+    }
+    const ddRow = last(pat.drawdowns);
+    if (ddRow) {
+      ddRow.low = bestDate;
+      ddRow.low_px = bestPx;
+      ddRow.drawdown_pct = (bestPx / (ddRow.top_px || top.price) - 1) * 100;
+    }
+    if (data.blocks && data.blocks.lows && data.blocks.lows.length) {
+      const blow = data.blocks.lows[data.blocks.lows.length - 1];
+      blow.date = bestDate;
+      if (bestDate === todayISO() && state.blockHeight) blow.height = state.blockHeight;
+      const ring = data.blocks.clock && data.blocks.clock.rings && data.blocks.clock.rings[2];
+      if (ring && blow.height) ring.end = blow.height - ring.lowHeight;
+      const biv = data.blocks.intervals;
+      if (biv) {
+        const bL2L = last(biv.low_to_low);
+        if (bL2L && blow.height) {
+          bL2L.to = bestDate;
+          bL2L.days = daysBetween(bL2L.from || data.lows[data.lows.length - 2].date, bestDate);
+          bL2L.blocks = blow.height - data.blocks.lows[data.blocks.lows.length - 2].height;
+          bL2L.confirmed = false;
+        }
+        const bT2L = last(biv.top_to_low);
+        if (bT2L && blow.height) {
+          bT2L.to = bestDate;
+          bT2L.days = daysBetween(top.date, bestDate);
+          bT2L.blocks = blow.height - data.blocks.tops[data.blocks.tops.length - 1].height;
+          bT2L.confirmed = false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function drawAll(animate) {
+    drawClock(animate);
+    drawHalving(animate);
+    drawDrawdown(animate);
+    drawWMA(animate);
+    drawOscillator("mvrv", animate);
+    drawOscillator("puell", animate);
+  }
+
+  /* ---------- live markers (cheap) ---------- */
+  function updateLiveMarks() {
+    if (!state.data || priceNow() == null) return;
+    const now = Date.now();
+    if (now - state.lastMarkerAt < 400) return;
+    state.lastMarkerAt = now;
+    const px = priceNow();
+    const day = daysBetween("2025-10-06", todayISO());
+    const dd = (px / TOP_PX - 1) * 100;
+    const ddEl = $("dd-today");
+    if (ddEl) {
+      const p = { l: 58, t: 18, r: 16, b: 42 };
+      const ih = 440 - p.t - p.b, iw = 960 - p.l - p.r;
+      ddEl.setAttribute("cx", p.l + (Math.min(day, 450) / 450) * iw);
+      ddEl.setAttribute("cy", p.t + ((5 - dd) / 100) * ih);
+    }
+    const { wma } = currentWMA();
+    const wmaEl = $("wma-today");
+    if (wmaEl && state.data.weeklyCloses.length) {
+      const rows = state.data.weeklyCloses;
+      const x0 = parseISO(rows[0].date), x1 = parseISO(weekEndISO(todayISO()));
+      const p = { l: 54, t: 18, r: 16, b: 42 };
+      const iw = 960 - p.l - p.r, ih = 440 - p.t - p.b;
+      const y0 = Math.log10(0.45), y1 = Math.log10(18);
+      const mult = px / wma;
+      wmaEl.setAttribute("cx", p.l + ((parseISO(todayISO()) - x0) / (x1 - x0)) * iw);
+      wmaEl.setAttribute("cy", p.t + ((y1 - Math.log10(mult)) / (y1 - y0)) * ih);
+    }
+    const hv = $("halving-today");
+    if (hv) {
+      const era = state.data.halving_paths.find((h) => h.era === "2024");
+      if (era && era.path.length) {
+        const base = era.base || (era.path.find((pt) => pt.d === 0) || era.path[0]).c;
+        const useBlocks = state.mode === "blocks";
+        const x = useBlocks && state.blockHeight ? state.blockHeight - 840000 : daysBetween(era.halving, todayISO());
+        const x0 = useBlocks ? 0 : -600, x1 = useBlocks ? 140000 : 1460;
+        const p = { l: 72, t: 28, r: 18, b: 46 };
+        const iw = 960 - p.l - p.r, ih = 460 - p.t - p.b;
+        const y0 = Math.log10(useBlocks ? 0.35 : 0.15), y1 = Math.log10(useBlocks ? 120 : 50);
+        const mult = px / base;
+        hv.setAttribute("cx", p.l + ((Math.min(Math.max(x, x0), x1) - x0) / (x1 - x0)) * iw);
+        hv.setAttribute("cy", p.t + ((y1 - Math.log10(Math.max(mult, 0.15))) / (y1 - y0)) * ih);
+      }
+    }
+  }
+
+  /* ---------- ingest new daily candles ---------- */
+  function dataEnds() {
+    return state.data.meta.dailyEnds || state.data.today.date;
+  }
+
+  function upsert(path, rec) {
+    const i = path.findIndex((p) => p.date === rec.date);
+    if (i >= 0) { Object.assign(path[i], rec); return 0; }
+    if (!path.length || rec.date > path[path.length - 1].date) { path.push(rec); return 1; }
+    let j = path.findIndex((p) => p.date > rec.date);
+    if (j < 0) j = path.length;
+    path.splice(j, 0, rec);
+    return 1;
+  }
+
+  function applyCandle(c) {
+    const data = state.data;
+    let added = 0;
+    const h2024 = data.halving_paths.find((h) => h.era === "2024");
+    if (h2024) {
+      const last = h2024.path[h2024.path.length - 1];
+      const rec = {
+        d: daysBetween(h2024.halving, c.date),
+        date: c.date, h: c.h, l: c.l, c: c.c,
+        b: last && last.b != null ? last.b + Math.round(Math.max(0, daysBetween(last.date, c.date)) * 144.5) : null,
+      };
+      if (c.date === todayISO() && state.blockHeight) rec.b = state.blockHeight - 840000;
+      added += upsert(h2024.path, rec);
+    }
+    const dd = data.top_dd_paths.find((t) => t.cycle === "2025");
+    if (dd) {
+      added += upsert(dd.path, {
+        d: daysBetween(dd.top, c.date), date: c.date, c: c.c,
+        dd_low: (c.l / TOP_PX - 1) * 100,
+        dd_close: (c.c / TOP_PX - 1) * 100,
+      }) ? 0 : 0;
+      upsert(dd.path, {
+        d: daysBetween(dd.top, c.date), date: c.date, c: c.c,
+        dd_low: (c.l / TOP_PX - 1) * 100,
+        dd_close: (c.c / TOP_PX - 1) * 100,
+      });
+    }
+    const we = weekEndISO(c.date);
+    const weeks = data.weeklyCloses;
+    const w = weeks.find((x) => x.date === we);
+    if (w) w.close = c.c;
+    else if (!weeks.length || we > weeks[weeks.length - 1].date) weeks.push({ date: we, close: c.c });
+    if (c.date > data.meta.dailyEnds) data.meta.dailyEnds = c.date;
+    state.candleLast = c.date;
+    return added;
+  }
+
+  async function fetchNewCandles() {
+    const start = dataEnds();
+    const url = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400&start=${start}T00:00:00Z&end=${new Date().toISOString()}`;
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) throw new Error("candles HTTP " + res.status);
+    const rows = await res.json();
+    const candles = rows.map((r) => ({
+      date: isoFromUTC(r[0] * 1000), l: +r[1], h: +r[2], o: +r[3], c: +r[4],
+    })).sort((a, b) => a.date.localeCompare(b.date));
+    let added = 0;
+    candles.forEach((c) => { added += applyCandle(c); });
+    state.candlesAdded += added;
+    if (candles.length) state.candleLast = candles[candles.length - 1].date;
+    const candChanged = refreshCandidateLow();
+    return { added, n: candles.length, last: state.candleLast, candChanged };
+  }
+
+  async function fetchMVRV() {
+    const last = state.data.mvrv.lastDate;
+    let url = `https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=btc&metrics=CapMVRVCur&frequency=1d&start_time=${last}&page_size=100`;
+    let newest = last;
+    while (url) {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) break;
+      const page = await res.json();
+      (page.data || []).forEach((rec) => {
+        if (!rec.CapMVRVCur) return;
+        const d = rec.time.slice(0, 10);
+        const v = +rec.CapMVRVCur;
+        const i = state.data.mvrv.dates.indexOf(d);
+        if (i >= 0) state.data.mvrv.values[i] = v;
+        else if (d > last) {
+          state.data.mvrv.dates.push(d);
+          state.data.mvrv.values.push(v);
+        }
+        if (d > newest) newest = d;
+      });
+      url = page.next_page_url || null;
+    }
+    state.data.mvrv.lastDate = newest;
+    state.mvrvLast = newest;
+  }
+
+  async function fetchHeight() {
+    const res = await fetch("https://mempool.space/api/blocks/tip/height", { cache: "no-store" });
+    if (!res.ok) throw new Error("height HTTP " + res.status);
+    const n = parseInt(await res.text(), 10);
+    if (!n) throw new Error("bad height");
+    state.blockHeight = n;
+    state.blockTime = new Date();
+    const next = state.data.blocks.nextHalving;
+    const left = next - n;
+    $("live-height").textContent = fmtInt(n);
+    $("block-meta").textContent = fmtInt(left) + " blocks to halving #" + 5 + "  ·  " + formatET(state.blockTime);
+    $("block-card").classList.add("live");
+  }
+
+  /* ---------- price stream ---------- */
+  function applyPrice(quote) {
+    state.livePrice = quote.price;
+    state.liveTime = quote.time;
+    state.liveSource = quote.source;
+    const ref = state.data && state.data.today ? state.data.today.bitstamp_close : null;
+    $("live-price").textContent = fmtUSD(quote.price, 2);
+    if (ref) {
+      const chg = (quote.price / ref - 1) * 100;
+      $("live-chg").textContent = fmtPct(chg, 2);
+      $("live-chg").className = "chg " + (chg >= 0 ? "up" : "down");
+    }
+    $("live-meta").textContent = quote.source + " · " + formatET(quote.time, true);
+    $("ticker").classList.add("live");
+    $("ticker").classList.remove("err");
+    updateLiveMarks();
+    updateStatus();
+  }
+
+  async function fetchPriceREST() {
+    let lastErr = null;
+    for (const api of REST_APIS) {
+      try {
+        const res = await fetch(api.url, { cache: "no-store" });
+        if (!res.ok) throw new Error(api.name + " HTTP " + res.status);
+        const q = api.parse(await res.json());
+        if (!q.price) throw new Error("bad payload");
+        applyPrice({ price: q.price, time: q.time, source: api.name + " REST" });
+        return;
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error("all REST tickers failed");
+  }
+
+  function connectWS() {
+    let ws;
+    try { ws = new WebSocket("wss://ws-feed.exchange.coinbase.com"); }
+    catch (e) { return null; }
+    let lastMsg = 0;
+    ws.onopen = () => {
+      state.wsOpen = true;
+      ws.send(JSON.stringify({ type: "subscribe", product_ids: ["BTC-USD"], channels: ["ticker"] }));
+      updateStatus();
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === "ticker" && msg.price) {
+        lastMsg = Date.now();
+        applyPrice({ price: +msg.price, time: msg.time ? new Date(msg.time) : new Date(), source: "Coinbase WS" });
+      }
+    };
+    ws.onclose = () => { state.wsOpen = false; updateStatus(); };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+    setInterval(() => {
+      if (!state.wsOpen || (lastMsg && Date.now() - lastMsg > 45000)) {
+        fetchPriceREST().catch(() => {});
+      }
+    }, 30000);
+    return ws;
+  }
+
+  function updateStatus() {
+    const bits = [];
+    bits.push(state.wsOpen ? "Coinbase WS live" : (state.liveSource || "price via REST"));
+    if (state.liveTime) bits.push("price " + formatET(state.liveTime, true));
+    if (state.blockHeight) bits.push("tip " + fmtInt(state.blockHeight) + (state.blockTime ? " at " + formatET(state.blockTime) : ""));
+    bits.push("candles through " + (state.candleLast || dataEnds()) + (state.candlesAdded ? ("  (+" + state.candlesAdded + " new days)") : ""));
+    if (state.mvrvLast) bits.push("MVRV through " + state.mvrvLast);
+    $("live-status").textContent = bits.join("  ·  ");
+  }
+
+  /* ---------- boot ---------- */
+  function setMode(mode) {
+    state.mode = mode;
+    $("mode-days").classList.toggle("on", mode === "days");
+    $("mode-blocks").classList.toggle("on", mode === "blocks");
+    drawClock(true);
+    drawHalving(true);
+  }
+
+  async function main() {
+    const params = new URLSearchParams(location.search);
+    const src = params.get("data") || "data.json";
+    const res = await fetch(src);
+    state.data = await res.json();
+    if (!state.data.weeklyCloses && state.data.wma200_weekly) {
+      state.data.weeklyCloses = state.data.wma200_weekly.map((w) => ({ date: w.date, close: w.close }));
+    }
+    $("gen-date").textContent = state.data.meta.generated;
+    state.candleLast = dataEnds();
+    state.mvrvLast = state.data.mvrv && state.data.mvrv.lastDate;
+    if (params.get("mode") === "blocks") state.mode = "blocks";
+    drawAll(true);
+    $("mode-days").classList.toggle("on", state.mode === "days");
+    $("mode-blocks").classList.toggle("on", state.mode === "blocks");
+    $("mode-days").addEventListener("click", () => setMode("days"));
+    $("mode-blocks").addEventListener("click", () => setMode("blocks"));
+
+    connectWS();
+    fetchPriceREST().catch((e) => {
+      $("ticker").classList.add("err");
+      $("live-meta").textContent = "live feed unavailable";
+      console.warn(e);
+    });
+    fetchHeight().then(() => { if (state.mode === "blocks") drawClock(false); updateStatus(); }).catch((e) => {
+      $("block-meta").textContent = "block height unavailable";
+      console.warn(e);
+    });
+    fetchNewCandles().then((info) => {
+      if (info.added > 0 || info.n > 0 || info.candChanged) drawAll(true);
+      updateStatus();
+    }).catch((e) => console.warn("candles", e));
+    fetchMVRV().then(() => { drawOscillator("mvrv", false); updateStatus(); }).catch((e) => console.warn("mvrv", e));
+
+    setInterval(() => { fetchNewCandles().then((info) => { if (info.added > 0 || info.candChanged) drawAll(false); updateStatus(); }).catch(() => {}); }, 15 * 60 * 1000);
+    setInterval(() => { fetchHeight().then(() => { if (state.mode === "blocks") drawClock(false); updateStatus(); }).catch(() => {}); }, 60 * 1000);
+    setInterval(() => { fetchMVRV().then(() => drawOscillator("mvrv", false)).catch(() => {}); }, 15 * 60 * 1000);
+    setInterval(updateStatus, 15000);
+  }
+
+  main().catch((e) => {
+    console.error(e);
+    $("live-status").textContent = "failed to load data.json";
+  });
+})();

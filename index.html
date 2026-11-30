@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Bitcoin Cycle Lab — live cycle clock, blocks, and on-chain metrics</title>
+  <meta name="description" content="Live Bitcoin cycle visuals: a clock that updates with price and block height, halving overlays, drawdowns, the 200-week average, MVRV, and the Puell Multiple. A pattern, not a schedule.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <div>
+        <p class="kicker">Bitcoin Cycle Lab</p>
+        <h1>Where the last three cycles actually rhyme</h1>
+      </div>
+    </div>
+    <div class="live-cards">
+      <div class="ticker" id="ticker">
+        <div class="ticker-label">Live BTC-USD</div>
+        <div class="ticker-row">
+          <span class="price" id="live-price">—</span>
+          <span class="chg" id="live-chg"></span>
+        </div>
+        <div class="ticker-meta" id="live-meta">connecting…</div>
+      </div>
+      <div class="ticker" id="block-card">
+        <div class="ticker-label">Chain tip</div>
+        <div class="ticker-row">
+          <span class="price" id="live-height">—</span>
+        </div>
+        <div class="ticker-meta" id="block-meta">blocks to next halving…</div>
+      </div>
+    </div>
+  </header>
+  <div class="status" id="live-status">loading embedded history…</div>
+
+  <main id="main">
+    <p class="lede">
+      Charts rebuild in the browser as new Coinbase daily candles arrive and as the live price and block height tick.
+      Rules were written on cycles that ended before 2024, then checked against 2024–26. Sample size is three or four cycles. That is a pattern, not a schedule.
+    </p>
+
+    <section class="panel" id="clock-sec">
+      <header class="sec-head">
+        <span class="num">01</span>
+        <div>
+          <h2>The cycle clock</h2>
+          <p>Switch between calendar days and block height. One lap in days is 1,434 — the average of the two finished low-to-low cycles. In blocks it is 212,612. Tops in days land in a thin wedge; in blocks that wedge is wider.</p>
+        </div>
+        <div class="toggle" role="group" aria-label="Clock unit">
+          <button type="button" id="mode-days" class="on">Days</button>
+          <button type="button" id="mode-blocks">Blocks</button>
+        </div>
+      </header>
+      <div class="viz" id="clock-wrap">
+        <svg id="clock" viewBox="0 0 900 820" role="img" aria-labelledby="clock-title clock-desc">
+          <title id="clock-title">Bitcoin cycle clock</title>
+          <desc id="clock-desc">Three concentric rings showing climb and decline of each Bitcoin cycle, with labeled markers for the 2015, 2018 and 2022 lows, the 2026 candidate low, and a gold marker for today.</desc>
+        </svg>
+      </div>
+      <div class="statgrid" id="clock-stats"></div>
+    </section>
+
+    <section class="panel" id="halving-sec">
+      <header class="sec-head">
+        <span class="num">02</span>
+        <div>
+          <h2>Since the halving</h2>
+          <p>Each era’s price as a multiple of the close on its halving day, log scale, from 600 days before the cut through 1,460 days after. Completed cycle lows sat 542, 513 and 516 days before the next halving (the purple band). Tops after those same cuts landed at 526, 548 and 534 days (green). The gold band is the same 513–542 day lookback applied to a ~9 Apr 2028 halving: 15 Oct–13 Nov 2026. Today and the 21 Nov 2026 candidate sit just past that band (8 days after 13 Nov).</p>
+        </div>
+      </header>
+      <div class="viz chart" id="halving-wrap">
+        <svg id="halving" viewBox="0 0 960 460" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Price multiple since each Bitcoin halving"></svg>
+        <div class="tip" id="halving-tip" hidden></div>
+      </div>
+      <div class="legend" id="halving-legend"></div>
+    </section>
+
+    <section class="panel" id="dd-sec">
+      <header class="sec-head">
+        <span class="num">03</span>
+        <div>
+          <h2>Drawdown from each cycle top</h2>
+          <p>Aligned on the day of the cycle high. Prior bears bottomed 77–87% down, 363–410 days after the top. This cycle’s deepest print so far is 56.4% on day 411 (21 Nov 2026, unconfirmed).</p>
+        </div>
+      </header>
+      <div class="viz chart" id="dd-wrap">
+        <svg id="drawdown" viewBox="0 0 960 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Percent drawdown from each cycle top"></svg>
+        <div class="tip" id="dd-tip" hidden></div>
+      </div>
+      <div class="legend" id="dd-legend"></div>
+    </section>
+
+    <section class="panel" id="wma-sec">
+      <header class="sec-head">
+        <span class="num">04</span>
+        <div>
+          <h2>Distance from the 200-week average</h2>
+          <p>Weekly close divided by the 200-week simple moving average, recomputed in the browser as new weeks form. Cycle lows have tagged or undercut the band. Peak multiples keep compressing: 15.8×, 3.98×, 2.35×.</p>
+        </div>
+      </header>
+      <div class="viz chart" id="wma-wrap">
+        <svg id="wma" viewBox="0 0 960 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Bitcoin price divided by its 200-week moving average"></svg>
+        <div class="tip" id="wma-tip" hidden></div>
+      </div>
+    </section>
+
+    <section class="panel" id="mvrv-sec">
+      <header class="sec-head">
+        <span class="num">05</span>
+        <div>
+          <h2>MVRV ratio</h2>
+          <p>Market cap divided by realized cap (CoinMetrics CapMVRVCur). Cycle-top readings compressed: 5.06 → 4.25 → 2.72 → 2.29. Confirmed lows printed 0.56, 0.69 and 0.78. The 21 Nov 2026 candidate low’s nearest MVRV is 1.10 on 20 Nov (21 Nov is not in yet) — still above the old bottom band.</p>
+        </div>
+      </header>
+      <div class="viz chart" id="mvrv-wrap">
+        <svg id="mvrv" viewBox="0 0 960 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Bitcoin MVRV ratio"></svg>
+        <div class="tip" id="mvrv-tip" hidden></div>
+      </div>
+      <div class="legend" id="mvrv-legend"></div>
+    </section>
+
+    <section class="panel" id="puell-sec">
+      <header class="sec-head">
+        <span class="num">06</span>
+        <div>
+          <h2>Puell Multiple</h2>
+          <p>Daily miner revenue divided by its 365-day average. Confirmed bottoms clustered at 0.36–0.45. Tops used to spike above 7; by 2021 and 2025 they printed only 1.51 and 1.04, so it is no longer a useful blow-off timer. Puell is not yet published through the 21 Nov 2026 candidate (the series ends 8 Nov).</p>
+        </div>
+      </header>
+      <div class="viz chart" id="puell-wrap">
+        <svg id="puell" viewBox="0 0 960 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Bitcoin Puell Multiple"></svg>
+        <div class="tip" id="puell-tip" hidden></div>
+      </div>
+      <div class="legend" id="puell-legend"></div>
+    </section>
+
+    <section class="panel methods" id="methods">
+      <header class="sec-head">
+        <span class="num">07</span>
+        <div>
+          <h2>Methods &amp; caveats</h2>
+          <p>How the numbers were built, what repeated out of sample, and what did not.</p>
+        </div>
+      </header>
+      <div class="prose">
+        <h3>Live updates</h3>
+        <p>Price streams from Coinbase’s public WebSocket (<code>ticker</code> on BTC-USD) and falls back to the REST ticker about every 30 seconds if the socket drops. New daily candles are pulled from Coinbase every 15 minutes for any day after the embedded history, then the clock, overlay, drawdown, and 200-week multiple are recomputed in the browser. Block height comes from mempool.space about every 60 seconds; the next halving is at block 1,050,000. Recent MVRV is refreshed from CoinMetrics’ community API (CORS-enabled). Puell is precomputed from blockchain.info miner revenue, which does not send CORS headers, so it only advances when history is rebuilt.</p>
+
+        <h3>Blocks versus days</h3>
+        <p>Halvings use the canonical heights 210,000 / 420,000 / 630,000 / 840,000. Tops and lows use the block at about 12:00 UTC on that date. Eras are exactly 210,000 blocks but not exactly the same number of days, because early blocks came faster than 10 minutes (the 2012 era lasted 1,319 days; the 2020 era lasted 1,440).</p>
+        <p>Calendar days are more repeatable for low-to-top (1,068 / 1,061 / 1,050 days, CV 0.7%) than blocks (160,864 / 155,133 / 153,768, CV 2.0%). Top-to-top likewise favors days (1,478 / 1,424 / 1,426 vs 227,494 / 209,293 / 208,834). Blocks do tighten the 2012-era outlier on halving-to-top (62,280 / 79,774 / 79,067 / 77,901). The last two pre-2024 mature tops were only 707 blocks apart, but the 2025 top arrived 1,520 blocks (~10.6 days) early — a miss versus that tight window, while the 526–548 day window caught it. Block counts do not systematically beat the calendar.</p>
+
+        <h3>Other metrics we checked</h3>
+        <ul>
+          <li><strong>MVRV</strong> (featured): tops 5.06 / 4.25 / 2.72 / 2.29; confirmed lows 0.56 / 0.69 / 0.78. The 2025 top continued to compress (qualitative hit). The candidate 2026 low at 1.10 (20 Nov reading) missed the old sub-0.8 bottom band — consistent with a shallower bear, or with the low not being in.</li>
+          <li><strong>Puell Multiple</strong> (featured): bottoms 0.37 / 0.36 / 0.45 (no reading yet at the 21 Nov 2026 candidate; the series ends 8 Nov). Tops 8.79 / 7.12 / 1.51 / 1.04 — the old “Puell &gt; 4” top rule failed in 2021 and 2025.</li>
+          <li><strong>Hash ribbons</strong> (30-day vs 60-day hashrate MA): no death-cross at any confirmed top, but death-cross days around lows were inconsistent (14 / 72 / 25 of the 121 days around each low). Not featured.</li>
+          <li><strong>Active addresses (90-day MA)</strong>: no stable cycle pattern (the 2022 low had more activity than the 2021 top). Not featured.</li>
+          <li>Realized cap as a standalone series, miner-revenue raw, and fee totals were either redundant with MVRV/Puell or behind CoinMetrics’ paid tier (CapRealUSD, RevUSD returned 403).</li>
+        </ul>
+
+        <h3>The “500 days after / 500 days before” claim</h3>
+        <p>Tops after the last three halvings came at 526, 548 and 534 days (mean 536). Calling that “~500 days” is a fair rounding, but it misses the 2012-era top at 367 days. Lows before the next cut are the tighter pattern: 542, 513 and 516 days (mean 524, range 513–542). A 2011 precursor trough sat about 405 days before the 2012 halving. The next-halving date of 17 Apr 2028 assumes a flat 10-minute block over the whole 210,000-block era; using the ~9.95-minute pace since 20 Apr 2024 points nearer 9 Apr 2028 (a plausible range is early April to early May). Measured 513–542 days before 9 Apr 2028, the next-low window is 15 Oct–13 Nov 2026. Today (21 Nov) sits 8 days past that band. The 21 Nov 2026 print at $55,106 is 505 days before 9 Apr 2028 (8 days shy of the 513–542 window), and exactly 513 days before the 17 Apr 2028 10-minute-block date.</p>
+
+        <h3>Please do not treat this as a forecast</h3>
+        <p>Three cycles is a tiny sample. Choosing the higher November peaks in 2013 and 2021 is disclosed, and it does make the day-based top wedge look tidier. Nothing here is investment advice.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>Bitcoin Cycle Lab · Bitstamp, Coinbase, mempool.space, CoinMetrics community, blockchain.info · generated <span id="gen-date">—</span></p>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
