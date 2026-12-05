@@ -68,6 +68,27 @@
       <div class="statgrid" id="clock-stats"></div>
     </section>
 
+    <section class="panel" id="cycles-sec">
+      <header class="sec-head">
+        <span class="num">01b</span>
+        <div>
+          <h2>Four-year cycles, row by row</h2>
+          <p>The same four-year cycle laid out once per row, oldest on top. Each row is its own log-scaled price range, so compare the shapes, not the heights. Hover or tap a candle for its OHLC and the distance from the previous cycle’s top.</p>
+        </div>
+      </header>
+      <div class="cycles-scroll" id="cycles-scroll" tabindex="0" aria-label="Weekly candles by four-year cycle; scrolls sideways on narrow screens">
+        <div class="cycles-inner" id="cycles-inner">
+          <svg id="cycles" role="img" aria-labelledby="cycles-title cycles-desc">
+            <title id="cycles-title">Bitcoin weekly candles by four-year cycle</title>
+            <desc id="cycles-desc">Four stacked rows of weekly candles: 2014 to 2017, 2018 to 2021, 2022 to 2025, and 2026 onward. Columns are Bear, Pre-Bull, 1st Bull and 2nd Bull years.</desc>
+          </svg>
+          <div class="tip" id="cycles-tip" hidden></div>
+        </div>
+      </div>
+      <p class="clock-note cycles-caption" id="cycles-caption">Each row is one 4-year cycle aligned by calendar year; the bear year is the year after the top.</p>
+      <p class="clock-note cycles-meta" id="cycles-meta"></p>
+    </section>
+
     <section class="panel" id="halving-sec">
       <header class="sec-head">
         <span class="num">02</span>

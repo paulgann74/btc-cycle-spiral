@@ -220,6 +220,23 @@ footer {
 .grid-line { stroke: var(--line); stroke-width: 1; }
 .axis-label { fill: var(--faint); font-family: var(--mono); font-size: 11px; }
 
+.cycles-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #0b1019;
+}
+.cycles-inner { position: relative; }
+.cycles-inner svg { display: block; touch-action: pan-x pan-y; }
+#cycles-tip { line-height: 1.45; font-size: 12.5px; }
+#cycles-tip.flip { transform: translate(calc(-100% - 12px), -10px); }
+#cycles-tip .mono { font-family: var(--mono); }
+.cycles-caption { margin-top: 12px; color: var(--text); }
+.cycles-meta { margin-top: 0; color: var(--faint); font-size: 12px; }
+.cycles-scroll:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
+
 @media (max-width: 800px) {
   .top { flex-direction: column; align-items: stretch; padding: 24px 5vw 16px; }
   .live-cards { justify-content: stretch; flex-direction: column; }

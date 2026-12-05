@@ -1042,6 +1042,306 @@
     return true;
   }
 
+  /* ---------- four-year cycle rows (weekly candles) ---------- */
+  const PHASES = [
+    { name: "Bear", color: "#ff7a8a", band: "rgba(255, 91, 110, 0.11)" },
+    { name: "Pre-Bull", color: "#6ea8fe", band: "rgba(110, 168, 254, 0.11)" },
+    { name: "1st Bull", color: "#2dd4bf", band: "rgba(45, 212, 191, 0.11)" },
+    { name: "2nd Bull", color: "#86e07a", band: "rgba(134, 224, 122, 0.11)" },
+  ];
+  const cyc = { data: null, tail: new Map(), lay: null, pinned: false, lastDraw: 0, width: 0 };
+
+  function utcTodayISO() { return isoFromUTC(Date.now()); }
+  function addDaysISO(iso, n) { return isoFromUTC(parseISO(iso) + n * 86400000); }
+  function mondayISO(iso) {
+    const dow = (new Date(parseISO(iso)).getUTCDay() + 6) % 7; // Mon=0
+    return addDaysISO(iso, -dow);
+  }
+  function dayFrac(iso) { // fraction of the calendar year elapsed at this date
+    const [y] = iso.split("-").map(Number);
+    const a = Date.UTC(y, 0, 1), b = Date.UTC(y + 1, 0, 1);
+    return { y, f: (parseISO(iso) - a) / (b - a) };
+  }
+  function fmtK(n) { return n >= 1000 ? "$" + (n / 1000).toFixed(n >= 100000 ? 1 : 1).replace(/\.0$/, "") + "k" : "$" + Math.round(n); }
+  function fmtPrice(n) { return n >= 1000 ? "$" + Math.round(n).toLocaleString("en-US") : "$" + n.toFixed(n < 100 ? 2 : 1).replace(/\.0$/, ""); }
+
+  function rebuildCycleTail() {
+    const d = cyc.data;
+    if (!d || !d.rows.length) return;
+    const row = d.rows[d.rows.length - 1];
+    const days = [...cyc.tail.values()].sort((a, b) => a[0].localeCompare(b[0]));
+    const weeks = new Map();
+    days.forEach(([date, o, h, l, c]) => {
+      const m = mondayISO(date);
+      const w = weeks.get(m);
+      if (!w) weeks.set(m, [m, o, h, l, c]);
+      else { w[2] = Math.max(w[2], h); w[3] = Math.min(w[3], l); w[4] = c; }
+    });
+    [...weeks.values()].forEach((w) => {
+      const i = row.weeks.findIndex((x) => x[0] === w[0]);
+      if (i >= 0) row.weeks[i] = w; else if (w[0] > row.weeks[row.weeks.length - 1][0]) row.weeks.push(w);
+    });
+    row.weeks.sort((a, b) => a[0].localeCompare(b[0]));
+    cyc.lastDaily = days.length ? days[days.length - 1][0] : d.meta.lastDaily;
+    cyc.liveOverlay = null;
+  }
+
+  function currentWeekWithLive() {
+    // returns the rows with the live ticker folded into the newest weekly candle (copy of that candle only)
+    const d = cyc.data;
+    const row = d.rows[d.rows.length - 1];
+    const last = row.weeks[row.weeks.length - 1];
+    const px = state.livePrice;
+    if (px && mondayISO(utcTodayISO()) === last[0]) {
+      const w = last.slice();
+      w[4] = px; w[2] = Math.max(w[2], px); w[3] = Math.min(w[3], px);
+      return { row, weeks: row.weeks.slice(0, -1).concat([w]) };
+    }
+    return { row, weeks: row.weeks };
+  }
+
+  function drawCycles() {
+    const d = cyc.data;
+    const svg = $("cycles");
+    if (!d || !svg) return;
+    const scroll = $("cycles-scroll");
+    const W = Math.max(Math.floor(scroll.clientWidth) || 720, 720);
+    cyc.width = W;
+    const narrow = W < 900;
+    const padL = 10, padR = 10, headTop = 6;
+    const rowH = narrow ? 140 : 156;
+    const footH = 62;
+    const nRows = d.rows.length;
+    const H = headTop + nRows * rowH + footH;
+    const colW = (W - padL - padR) / 4;
+    const fy = headTop + nRows * rowH;
+    svg.setAttribute("width", W);
+    svg.setAttribute("height", H);
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    $("cycles-inner").style.width = W + "px";
+    [...svg.querySelectorAll(":scope > :not(title):not(desc)")].forEach((n) => n.remove());
+    const live = currentWeekWithLive();
+    const FONT = "Instrument Sans, sans-serif", MONO = "IBM Plex Mono, ui-monospace, monospace";
+    const halo = "paint-order: stroke; stroke: #0b1019; stroke-width: 3px; stroke-linejoin: round;";
+    const text = (x, y, str, o) => {
+      const t = svgEl("text", Object.assign({ x, y, "font-family": FONT, "font-size": 11.5 }, o || {}));
+      if (!(o && o.nohalo)) t.setAttribute("style", halo);
+      t.textContent = str;
+      svg.appendChild(t);
+      return t;
+    };
+    // phase bands
+    PHASES.forEach((p, i) => {
+      svg.appendChild(svgEl("rect", { x: padL + i * colW, y: headTop, width: colW, height: fy - headTop, fill: p.band }));
+    });
+    for (let i = 1; i < 4; i++) svg.appendChild(svgEl("line", { x1: padL + i * colW, x2: padL + i * colW, y1: headTop, y2: fy, stroke: "#223044", "stroke-width": 1, "stroke-dasharray": "2 4" }));
+    for (let r = 1; r < nRows; r++) svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: headTop + r * rowH, y2: headTop + r * rowH, stroke: "#223044", "stroke-width": 1 }));
+
+    const lay = { rows: [], W, H, padL, colW, rowH, headTop };
+    const plotTopOff = 38, plotBotOff = 24;
+    const cw = Math.max(1.6, Math.min(5, (colW / 52) * 0.68));
+    d.rows.forEach((row, ri) => {
+      const rowTop = headTop + ri * rowH;
+      const pTop = rowTop + plotTopOff, pBot = rowTop + rowH - plotBotOff;
+      const weeks = ri === nRows - 1 ? live.weeks : row.weeks;
+      let hi = -Infinity, lo = Infinity;
+      weeks.forEach((w) => { hi = Math.max(hi, w[2]); lo = Math.min(lo, w[3]); });
+      const lh = Math.log(hi), ll = Math.log(lo);
+      const yOf = (p) => pTop + ((lh - Math.log(p)) / (lh - ll || 1)) * (pBot - pTop);
+      const xOf = (mon) => {
+        const { y, f } = dayFrac(addDaysISO(mon, 3));
+        return padL + (y - row.start + f) * colW;
+      };
+      // year labels
+      for (let c = 0; c < 4; c++) {
+        const yr = row.start + c;
+        const future = Date.UTC(yr, 0, 1) > Date.now();
+        text(padL + c * colW + 9, rowTop + 22, String(yr), { fill: PHASES[c].color, "font-size": 15, "font-weight": 700, "font-family": MONO, opacity: future ? 0.6 : 1, nohalo: true });
+      }
+      const pts = [];
+      const g = svgEl("g", {});
+      weeks.forEach((w, wi) => {
+        const x = xOf(w[0]);
+        const up = w[4] >= w[1];
+        const col = up ? GREEN : RED;
+        const yh = yOf(w[2]), yl = yOf(w[3]), yo = yOf(w[1]), yc = yOf(w[4]);
+        g.appendChild(svgEl("line", { x1: x, x2: x, y1: yh, y2: yl, stroke: col, "stroke-width": 1 }));
+        const top = Math.min(yo, yc), bh = Math.max(1, Math.abs(yo - yc));
+        g.appendChild(svgEl("rect", { x: x - cw / 2, y: top, width: cw, height: bh, fill: col }));
+        pts.push({ x, w, wi });
+      });
+      svg.appendChild(g);
+      const info = { ri, row, rowTop, pts, yOf, weeks };
+      lay.rows.push(info);
+
+      const lastRow = ri === nRows - 1;
+      // top / low labels
+      const hiW = weeks.reduce((a, w) => (w[2] > a[2] ? w : a), weeks[0]);
+      const loW = weeks.reduce((a, w) => (w[3] < a[3] ? w : a), weeks[0]);
+      const clampX = (x, str, size = 11.5) => {
+        const half = (str.length * 6.3 * (size / 11.5)) / 2 + 2;
+        return Math.max(padL + half, Math.min(W - padR - half, x));
+      };
+      if (!lastRow) {
+        const s1 = "Top " + fmtPrice(row.high.price);
+        const hx = xOf(hiW[0]);
+        text(clampX(hx, s1), yOf(hiW[2]) - 6, s1, { fill: "#f0c14b", "text-anchor": "middle", "font-weight": 600 });
+        svg.appendChild(svgEl("circle", { cx: hx, cy: yOf(hiW[2]), r: 2.4, fill: "#f0c14b" }));
+      }
+      const s2 = (lastRow ? "Low " : "Low ") + fmtPrice(row.low.price);
+      const lx = xOf(loW[0]);
+      const lowAnchor = lastRow ? "end" : "middle";
+      text(lastRow ? lx - 4 : clampX(lx, s2), yOf(loW[3]) + 13, s2, { fill: "#ff9aa6", "text-anchor": lowAnchor, "font-weight": 600 });
+      svg.appendChild(svgEl("circle", { cx: lx, cy: yOf(loW[3]), r: 2.4, fill: "#ff9aa6" }));
+
+      if (lastRow) {
+        const lw = weeks[weeks.length - 1];
+        const nx = xOf(lw[0]), ny = yOf(lw[4]);
+        const ring = svgEl("circle", { cx: nx, cy: ny, r: 8, fill: "none", stroke: "#f7931a", "stroke-width": 1.5, opacity: 0.55 });
+        svg.appendChild(ring);
+        svg.appendChild(svgEl("circle", { cx: nx, cy: ny, r: 3.6, fill: "#f7931a", stroke: "#0b1019", "stroke-width": 1.2 }));
+        text(nx + 13, ny - 5, "NOW", { fill: "#f7931a", "font-weight": 700, "font-size": 11.5 });
+        text(nx + 13, ny + 11, fmtPrice(lw[4]), { fill: "#f7931a", "font-weight": 600, "font-size": 12 });
+        // prior-cycle top reference in the empty 2028–29 space
+        const cx = padL + 3 * colW;
+        text(cx, rowTop + rowH / 2 - 4, "Prior cycle top", { fill: "#8b97a8", "text-anchor": "middle", "font-size": 12, nohalo: true });
+        text(cx, rowTop + rowH / 2 + 14, fmtPrice(row.priorTop.price) + " · " + fmtMDY(row.priorTop.date), { fill: "#c3ccda", "text-anchor": "middle", "font-size": 12.5, "font-weight": 600, nohalo: true });
+      }
+    });
+    // stepped footer
+    const step = 8, base = fy + 24;
+    let pathD = "";
+    PHASES.forEach((p, i) => {
+      const y = base - i * step;
+      const x0 = padL + i * colW, x1 = x0 + colW;
+      pathD += (i === 0 ? `M ${x0} ${y}` : ` L ${x0} ${y}`) + ` L ${x1} ${y}`;
+    });
+    svg.appendChild(svgEl("path", { d: pathD, fill: "none", stroke: "#2b3a52", "stroke-width": 5, "stroke-linejoin": "miter" }));
+    PHASES.forEach((p, i) => {
+      const y = base - i * step;
+      svg.appendChild(svgEl("line", { x1: padL + i * colW + 1, x2: padL + (i + 1) * colW - 1, y1: y, y2: y, stroke: p.color, "stroke-width": 2, opacity: 0.9 }));
+      text(padL + i * colW + colW / 2, base + 22, p.name, { fill: p.color, "text-anchor": "middle", "font-size": 14, "font-weight": 700, nohalo: true });
+    });
+    // selection guide (above everything, below overlay)
+    const guide = svgEl("line", { id: "cycles-guide", y1: 0, y2: 0, x1: 0, x2: 0, stroke: "#e9eef6", "stroke-width": 1, opacity: 0.6, visibility: "hidden", "pointer-events": "none" });
+    svg.appendChild(guide);
+    cyc.lay = lay;
+    const lastW = live.weeks[live.weeks.length - 1];
+    const partial = mondayISO(cyc.lastDaily || d.meta.lastDaily) === lastW[0] && addDaysISO(lastW[0], 6) > (cyc.lastDaily || d.meta.lastDaily);
+    lay.partialMon = partial ? lastW[0] : null;
+    $("cycles-meta").textContent = `Weekly candles, Monday start (UTC), through ${fmtMDY(cyc.lastDaily || d.meta.lastDaily)}${partial ? " (current week still forming)" : ""}. ${d.meta.source}.` + (W > scroll.clientWidth + 2 ? " Scroll sideways to see the full chart." : "");
+    cyc.lastDraw = Date.now();
+  }
+
+  function cyclesPick(ev) {
+    const lay = cyc.lay;
+    if (!lay) return null;
+    const rect = $("cycles").getBoundingClientRect();
+    const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
+    const ri = Math.floor((py - lay.headTop) / lay.rowH);
+    if (ri < 0 || ri >= lay.rows.length) return null;
+    const info = lay.rows[ri];
+    let best = null, bd = Infinity;
+    info.pts.forEach((p) => { const dd = Math.abs(p.x - px); if (dd < bd) { bd = dd; best = p; } });
+    const tol = Math.max(6, lay.colW / 52 * 1.6);
+    if (!best || bd > tol) return null;
+    return { info, pt: best, px, py };
+  }
+
+  function showCycleTip(hit) {
+    const tip = $("cycles-tip"), guide = $("cycles-guide");
+    if (!hit) { tip.hidden = true; if (guide) guide.setAttribute("visibility", "hidden"); cyc.pinned = false; return; }
+    const { info, pt } = hit;
+    const [mon, o, h, l, c] = pt.w;
+    const ref = info.row.priorTop;
+    const pc = (v) => fmtPct((v / ref.price - 1) * 100);
+    const partial = cyc.lay.partialMon === mon;
+    const isoEnd = addDaysISO(mon, 6);
+    const yr = new Date(parseISO(addDaysISO(mon, 3))).getUTCFullYear();
+    const phase = PHASES[yr - info.row.start] ? PHASES[yr - info.row.start].name : "";
+    tip.innerHTML =
+      `<strong>Week of ${fmtMDY(mon)}</strong>${partial ? " <span style=\"color:#8b97a8\">(so far)</span>" : ""}<br>` +
+      `<span style="color:#8b97a8">${yr} · ${phase}</span><br>` +
+      `<span class="mono">O ${fmtUSD(o)} &nbsp; H ${fmtUSD(h)}<br>L ${fmtUSD(l)} &nbsp; C ${fmtUSD(c)}</span><br>` +
+      `<span style="color:#8b97a8">vs prior top ${fmtUSD(ref.price)} (${fmtMDY(ref.date)})</span><br>` +
+      `Close <strong style="color:${c < ref.price ? RED : GREEN}">${pc(c)}</strong> · Low ${pc(l)}`;
+    tip.hidden = false;
+    const scroll = $("cycles-scroll");
+    const tw = tip.offsetWidth;
+    const visRight = scroll.scrollLeft + scroll.clientWidth;
+    const flip = pt.x + 12 + tw > Math.min(cyc.width, visRight);
+    tip.classList.toggle("flip", flip);
+    tip.style.left = pt.x + "px";
+    const ty = Math.max(6, Math.min(cyc.lay.H - tip.offsetHeight - 6, info.rowTop + 30));
+    tip.style.top = ty + "px";
+    if (guide) {
+      guide.setAttribute("x1", pt.x); guide.setAttribute("x2", pt.x);
+      guide.setAttribute("y1", info.rowTop + 4); guide.setAttribute("y2", info.rowTop + cyc.lay.rowH - 4);
+      guide.setAttribute("visibility", "visible");
+    }
+  }
+
+  function setupCycles() {
+    const svg = $("cycles");
+    svg.addEventListener("pointermove", (ev) => {
+      if (ev.pointerType !== "mouse") return;
+      showCycleTip(cyclesPick(ev));
+      cyc.pinned = !$("cycles-tip").hidden;
+    });
+    svg.addEventListener("pointerleave", (ev) => { if (ev.pointerType === "mouse") showCycleTip(null); });
+    svg.addEventListener("click", (ev) => {
+      const hit = cyclesPick(ev);
+      showCycleTip(hit);
+      cyc.pinned = !!hit;
+    });
+    let rt = null;
+    window.addEventListener("resize", () => {
+      clearTimeout(rt);
+      rt = setTimeout(() => { if (Math.max($("cycles-scroll").clientWidth, 720) !== cyc.width && !cyc.pinned) drawCycles(); }, 150);
+    });
+  }
+
+  async function fetchCycleTail() {
+    const d = cyc.data;
+    if (!d) return;
+    const seamNext = addDaysISO(d.meta.seam, 1);
+    const start = d.meta.tailStart > seamNext ? d.meta.tailStart : seamNext;
+    const url = `https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400&start=${start}T00:00:00Z&end=${new Date().toISOString()}`;
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) throw new Error("cycle tail HTTP " + res.status);
+    const rows = await res.json();
+    const today = utcTodayISO();
+    let n = 0;
+    rows.forEach((r) => {
+      const date = isoFromUTC(r[0] * 1000);
+      if (date > today || date < start) return;
+      cyc.tail.set(date, [date, +r[3], +r[2], +r[1], +r[4]]);
+      n++;
+    });
+    if (n) rebuildCycleTail();
+    return n;
+  }
+
+  async function loadCycles() {
+    const res = await fetch("cycles.json");
+    if (!res.ok) throw new Error("cycles.json HTTP " + res.status);
+    cyc.data = await res.json();
+    cyc.data.dailyTail.forEach((r) => cyc.tail.set(r[0], r));
+    cyc.lastDaily = cyc.data.meta.lastDaily;
+    rebuildCycleTail();
+    setupCycles();
+    drawCycles();
+    const refresh = () => fetchCycleTail().then((n) => { if (n && !cyc.pinned) drawCycles(); }).catch((e) => console.warn("cycles", e));
+    refresh();
+    setInterval(refresh, 15 * 60 * 1000);
+  }
+
+  function liveCycles() {
+    // fold the live ticker into the newest weekly candle, at most every 5 s and never while a tooltip is open
+    if (!cyc.data || !cyc.lay || cyc.pinned || Date.now() - cyc.lastDraw < 5000) return;
+    drawCycles();
+  }
+
   function drawAll(animate) {
     drawClock(animate);
     drawHalving(animate);
@@ -1049,11 +1349,13 @@
     drawWMA(animate);
     drawOscillator("mvrv", animate);
     drawOscillator("puell", animate);
+    if (cyc.data) drawCycles();
   }
 
   /* ---------- live markers (cheap) ---------- */
   function updateLiveMarks() {
     if (!state.data || priceNow() == null) return;
+    liveCycles();
     const now = Date.now();
     if (now - state.lastMarkerAt < 400) return;
     state.lastMarkerAt = now;
@@ -1300,6 +1602,7 @@
     state.mvrvLast = state.data.mvrv && state.data.mvrv.lastDate;
     if (params.get("mode") === "blocks") state.mode = "blocks";
     drawAll(true);
+    loadCycles().catch((e) => { console.warn("cycles", e); const m = $("cycles-meta"); if (m) m.textContent = "Cycle rows unavailable (cycles.json failed to load)."; });
     $("mode-days").classList.toggle("on", state.mode === "days");
     $("mode-blocks").classList.toggle("on", state.mode === "blocks");
     $("mode-days").addEventListener("click", () => setMode("days"));
